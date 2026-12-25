@@ -931,13 +931,14 @@ function displayS(u, direction, model, skipFirstDwell) {
 
 // La estimacion tendia a ir adelantada (trenes saliendo de la estacion
 // antes de que pusiera 0 min): objetivo con un pequeno retraso de
-// seguridad y tope duro justo antes de la siguiente estacion mientras
-// sus minutos en ese sentido sean >0. Al ponerse a 0, el tope pasa a
-// la estacion siguiente. Solo se mira la siguiente estacion del tren:
-// los minutos >0 de estaciones ya pasadas son del tren que viene detras.
+// seguridad y tope duro en la propia siguiente estacion mientras sus
+// minutos en ese sentido sean >0. Si llega antes de tiempo se queda
+// parado en el punto de la parada, no delante de ella; la retencion
+// (heldIdx) impide que salga hasta que ponga 0 o actue la salvaguarda.
+// Solo se mira la siguiente estacion del tren: los minutos >0 de
+// estaciones ya pasadas son del tren que viene detras.
 const SAFETY_DELAY_SEC = 25;
 const SAFETY_DELAY_MIN = SAFETY_DELAY_SEC / 60;
-const STATION_CAP_EPS_MIN = 2 / 60; // tope 2 s de recorrido antes
 function nextStationInfo(u, direction, model) {
   model = model || modelFor(direction);
   const v = direction === "armilla" ? u : model.total - u; // min de marcha
@@ -946,8 +947,8 @@ function nextStationInfo(u, direction, model) {
   return {
     stationIdx: direction === "armilla" ? k : STATIONS.length - 1 - k,
     capU: direction === "armilla"
-      ? model.travelCum[k] - STATION_CAP_EPS_MIN
-      : model.total - (model.travelCum[k] - STATION_CAP_EPS_MIN),
+      ? model.travelCum[k]
+      : model.total - model.travelCum[k],
   };
 }
 function capBeforeNextStation(u, direction, minutes, model) {
@@ -1975,14 +1976,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
           isFinite(nextOutMin) &&
           nextOutMin <= terminalDepartureLeadMin(originTerminal, model);
         if (bornDeparting) u0 = terminalS(originTerminal, model);
+        const cappedU0 = Math.max(0, Math.min(model.total,
+          capBeforeNextStation(u0, dir, minutes, model)));
+        // Nacido ya en/pasada la siguiente estacion con minutos >0:
+        // nace retenido en la propia parada hasta que ponga 0.
+        const bornHeld = cappedU0 !== u0 && !(best && best.heldIdx !== undefined)
+          ? nextStationInfo(u0, dir, model) : null;
         return {
           s, t: now,
           // La marca de terminador se conserva hasta Cerrillo aunque
           // un refresco deje de implicarla.
           toCerrillo: endsCerrillo || !!(best && best.toCerrillo &&
             dir === "albolote" && u0 > cerrilloU - 1),
-          u: Math.max(0, Math.min(model.total,
-             capBeforeNextStation(u0, dir, minutes, model))),
+          u: cappedU0,
           shown: best ? best.shown : s,
           marker: best ? best.marker : null,
           _isNew: !best,
@@ -2018,9 +2024,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // cada dato y la salvaguarda de 90 s / minutos que
           // vuelven a subir nunca liberaba al tren clavado
           // antes de Juncaril/Albolote.
-          heldIdx: best ? best.heldIdx : undefined,
-          heldSince: best ? best.heldSince : undefined,
-          heldMinMinutes: best ? best.heldMinMinutes : undefined,
+          heldIdx: best && best.heldIdx !== undefined ? best.heldIdx
+            : bornHeld ? bornHeld.stationIdx : undefined,
+          heldSince: best && best.heldIdx !== undefined ? best.heldSince
+            : bornHeld ? now : undefined,
+          heldMinMinutes: best && best.heldIdx !== undefined
+            ? best.heldMinMinutes
+            : bornHeld ? minutes[bornHeld.stationIdx] : undefined,
+          heldStationU: best && best.heldIdx !== undefined
+            ? best.heldStationU
+            : bornHeld ? cappedU0 : undefined,
           exemptIdx: best ? best.exemptIdx : undefined,
         };
       }).filter((tr) => {
@@ -2599,6 +2612,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // nunca para ni retrocede por un salto de datos. El objetivo
           // lleva el retraso de seguridad para no ir adelantado.
           const target = tr.s + sign * ((now - tr.t) / 60000 - SAFETY_DELAY_MIN);
+          const preClampU = tr.u;
           let err = sign * (target - tr.u); // >0: va retrasado
           const MAX_LAG = 0.75; // min: limite de retraso/adelanto
           if (err > MAX_LAG) { tr.u = target - sign * MAX_LAG; err = MAX_LAG; }
@@ -2606,36 +2620,61 @@ class MetroGranadaMapCard extends HTMLElementBase {
           const rate = 1 + Math.max(-0.55, Math.min(0.9, err * 0.6));
           const prevU = tr.u;
           tr.u = Math.max(0, Math.min(modelFor(dir).total, tr.u + sign * dtMin * rate));
-          // Tope: no pasar de la siguiente estacion mientras ponga
-          // minutos >0 en este sentido. Si el tope retiene al tren, se
-          // reancla el objetivo a su posicion para que al ponerse a 0
-          // arranque suave desde ahi y no salte por el tiempo retenido.
+          // Tope: si llega a la siguiente estacion antes de que ponga
+          // 0, se queda parado en la propia parada (en su punto), no
+          // delante, y no sale hasta que ponga 0. La retencion se
+          // guarda en heldIdx/heldStationU porque al estar justo en
+          // la estacion la "siguiente" ya seria la posterior. Si el
+          // tope retiene al tren, se reancla el objetivo a su posicion
+          // para que al ponerse a 0 arranque suave desde ahi y no
+          // salte por el tiempo retenido.
           // Salvaguarda: si el 0 se pierde entre refrescos de la fuente
           // (los minutos saltan hacia arriba, ya cuentan el siguiente
           // tren) o la retencion pasa de 90 s, se libera esa estacion
           // para no dejar el tren clavado hasta el tren de detras.
           const minutes = this["_" + dir + "Minutes"];
-          const info = nextStationInfo(tr.u, dir);
+          // La siguiente estacion se mira desde donde venia el tren:
+          // si en este frame ya la ha cruzado, sigue siendo esa la
+          // que manda (con el tope justo en su punto, mirar desde
+          // tr.u daria ya la estacion posterior y se escaparia).
+          const info = nextStationInfo(
+            sign > 0 ? Math.min(preClampU, prevU)
+              : Math.max(preClampU, prevU), dir);
           if (tr.exemptIdx !== undefined && tr.exemptIdx !== info.stationIdx) {
             delete tr.exemptIdx;
           }
-          let capped = tr.exemptIdx === info.stationIdx
-            ? tr.u : capBeforeNextStation(tr.u, dir, minutes);
-          if (capped !== tr.u) {
+          let capped = tr.u;
+          if (tr.heldIdx !== undefined && tr.heldStationU !== undefined) {
+            const mHeld = minutes && minutes[tr.heldIdx];
+            if (isFinite(mHeld)) {
+              tr.heldMinMinutes = Math.min(
+                tr.heldMinMinutes === undefined ? mHeld : tr.heldMinMinutes,
+                mHeld);
+            }
+            const released = (isFinite(mHeld) && mHeld <= 0) ||
+              (isFinite(mHeld) && mHeld > tr.heldMinMinutes + 1) ||
+              now - tr.heldSince > 90000;
+            if (released) {
+              delete tr.heldIdx;
+              delete tr.heldSince;
+              delete tr.heldMinMinutes;
+              delete tr.heldStationU;
+            } else {
+              capped = tr.heldStationU; // parado en la parada
+            }
+          }
+          if (capped === tr.u && tr.heldIdx === undefined) {
             const mNext = minutes && minutes[info.stationIdx];
-            if (tr.heldIdx !== info.stationIdx) {
+            if (tr.exemptIdx !== info.stationIdx && isFinite(mNext) &&
+                mNext > 0 && sign * (tr.u - info.capU) > 0) {
+              capped = info.capU; // llega antes: parado en la parada
+            }
+            if (capped !== tr.u) {
               tr.heldIdx = info.stationIdx;
               tr.heldSince = now;
-              tr.heldMinMinutes = mNext;
-            } else {
-              tr.heldMinMinutes = Math.min(tr.heldMinMinutes, mNext);
-              if (mNext > tr.heldMinMinutes + 1 || now - tr.heldSince > 90000) {
-                tr.exemptIdx = info.stationIdx;
-                capped = tr.u; // liberado: ya paso aunque no se viera el 0
-              }
+              tr.heldMinMinutes = minutes && minutes[info.stationIdx];
+              tr.heldStationU = capped;
             }
-          } else if (tr.heldIdx !== undefined && tr.heldIdx !== info.stationIdx) {
-            delete tr.heldIdx;
           }
           if (capped !== tr.u) {
             tr.u = capped;
