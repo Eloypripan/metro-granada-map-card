@@ -1,0 +1,7 @@
+# Recurso (Ajustes -> Paneles -> Recursos, o en la vista):
+#   /local/metro-granada-map-card.js  (tipo: Modulo JavaScript)
+type: custom:metro-granada-map-card
+entity_albolote: sensor.metro_sentido_albolote
+entity_armilla: sensor.metro_sentido_armilla
+entity_aprendido: sensor.metro_aprendido # opcional; sin el, tiempos por distancia
+height: 520px

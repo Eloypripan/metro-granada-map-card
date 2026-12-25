@@ -1,0 +1,236 @@
+[
+ {
+  "id": "daa1dd97cb50bc39",
+  "type": "tab",
+  "label": "Metro aprendizaje",
+  "disabled": false,
+  "info": "Aprende segundos por tramo y parada del Metro de Granada desde las llegadas/salidas (minutos a 0) y los publica en metro/aprendido para la tarjeta del mapa."
+ },
+ {
+  "id": "6e0d0e9b42ecd8ba",
+  "type": "comment",
+  "z": "daa1dd97cb50bc39",
+  "name": "Cómo funciona y persistencia",
+  "x": 260,
+  "y": 60,
+  "wires": [],
+  "info": "Aprende segundos por tramo y parada desde las llegadas (minutos a 0) y salidas (deja de ser 0) del topic de minutos por estación, sin tocar su flujo que publica los minutos.\n\nPublica retenido en metro/aprendido y crea sensor.metro_aprendido en HA por descubrimiento MQTT; la tarjeta del mapa lo usa mezclado por conteo.\n\nPersistencia: contexto de flujo con store 'file' si settings.js lo define:\ncontextStorage: { default: { module: 'memory' }, file: { module: 'localfilesystem' } }\nSi no, cae a global en memoria y al rearrancar recupera valor y conteo del retenido metro/aprendido (se pierden solo las muestras sueltas).\n\nAl importar, elige tu broker MQTT habitual en los nodos MQTT (el que trae el flujo es un marcador localhost)."
+ },
+ {
+  "id": "6db264530ad35cdd",
+  "type": "mqtt in",
+  "z": "daa1dd97cb50bc39",
+  "name": "Minutos por estación",
+  "x": 260,
+  "y": 160,
+  "wires": [
+   [
+    "075d30bd069ad02e"
+   ]
+  ],
+  "topic": "metro/paradas",
+  "qos": "1",
+  "datatype": "json",
+  "broker": "f582d553c9717b21",
+  "nl": false,
+  "rap": true,
+  "rh": 0,
+  "inputs": 0
+ },
+ {
+  "id": "075d30bd069ad02e",
+  "type": "function",
+  "z": "daa1dd97cb50bc39",
+  "name": "Aprender llegadas, paradas y tramos",
+  "x": 560,
+  "y": 160,
+  "wires": [
+   [
+    "ad3aca4decc4b274"
+   ],
+   [
+    "77fbcb8315a1f4b1"
+   ],
+   [
+    "e2d00a4d84ca8d05"
+   ]
+  ],
+  "func": "\n// Aprende segundos reales del Metro de Granada desde los minutos por\n// estacion: llegada = pasa a 0, salida = deja de ser 0.\n// - parada[estacion]  = tiempo en 0 (con llegada observada)\n// - tramo[i]          = llegada a la estacion siguiente menos llegada\n//                       a la anterior, emparejando trenes por orden\n//                       (cola FIFO) dentro de una ventana plausible\n// Valores robustos: mediana de las ultimas 21 muestras, con descarte\n// de imposibles y de saltos lejos de lo ya aprendido.\n// Persistencia: contexto de flujo con store \"file\" si esta configurado\n// en settings.js; si no, global (memoria) y el retenido MQTT\n// metro/aprendido sirve de semilla al rearrancar.\nconst ESTACIONES = [\"albolote\", \"juncaril\", \"vicuna\", \"anfiteatro\", \"maracena\", \"cerrillo_de_maracena\", \"jaen\", \"estacion_de_autobuses\", \"argentinita\", \"luis_amador\", \"villarejo\", \"caleta\", \"estacion_de_ferrocarril\", \"universidad\", \"mendez_nunez\", \"recogidas\", \"alcazar_genil\", \"hipica\", \"andres_segovia\", \"palacio_de_deportes\", \"nuevo_los_carmenes\", \"dilar\", \"parque_tecnologico\", \"sierra_nevada\", \"fernando_de_los_rios\", \"armilla\"];\nconst ESPERADO_SEG = [165, 210, 80, 97, 145, 124, 103, 89, 76, 64, 100, 63, 47, 86, 141, 124, 119, 53, 89, 80, 84, 94, 150, 127, 124]; // por distancia, solo para la ventana\nconst CLAVE = \"metroAprendizaje\";\n\nfunction leerEstado() {\n    try { const e = flow.get(CLAVE, \"file\"); if (e) return e; } catch (err) {}\n    return global.get(CLAVE) || null;\n}\nfunction guardarEstado(e) {\n    try { flow.set(CLAVE, e, \"file\"); return; } catch (err) {}\n    global.set(CLAVE, e);\n}\nfunction statVacio() { return { valor: null, conteo: 0, muestras: [], descartados: 0 }; }\nfunction estadoNuevo() {\n    const stats = {};\n    for (const dir of [\"armilla\", \"albolote\"]) {\n        stats[\"tramos_\" + dir] = ESPERADO_SEG.map(statVacio);\n        stats[\"paradas_\" + dir] = ESTACIONES.map(statVacio);\n    }\n    return { version: 1, ultimoT: 0, ultimaFirma: \"\", prev: { armilla: [], albolote: [] },\n        ceroDesde: { armilla: [], albolote: [] },\n        llegadaObservada: { armilla: [], albolote: [] },\n        colas: { armilla: ESTACIONES.map(() => []), albolote: ESTACIONES.map(() => []) },\n        stats };\n}\n// Semilla desde el ultimo retenido metro/aprendido si el contexto se\n// perdio (reinicio sin store de archivo): se recupera valor y conteo.\nfunction sembrar(e) {\n    const semilla = global.get(\"metroAprendidoSemilla\");\n    if (!semilla) return;\n    for (const dir of [\"armilla\", \"albolote\"]) {\n        for (const tipo of [\"tramos\", \"paradas\"]) {\n            const valores = semilla[tipo + \"_\" + dir] || [];\n            const conteos = semilla[\"conteos_\" + tipo + \"_\" + dir] || [];\n            e.stats[tipo + \"_\" + dir].forEach((st, i) => {\n                if (typeof valores[i] === \"number\" && conteos[i] > 0) {\n                    st.valor = valores[i]; st.conteo = conteos[i];\n                    st.muestras = [valores[i]];\n                }\n            });\n        }\n    }\n}\nfunction mediana(a) {\n    const b = [...a].sort((x, y) => x - y);\n    const m = Math.floor(b.length / 2);\n    return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2;\n}\nfunction aprender(st, valor, min, max) {\n    if (!isFinite(valor) || valor < min || valor > max) { st.descartados++; return false; }\n    if (st.conteo >= 5 && st.valor !== null &&\n        Math.abs(valor - st.valor) > Math.max(50, st.valor * 0.65)) {\n        st.descartados++; return false; // salto raro: no ensuciar la mediana\n    }\n    st.muestras.push(valor);\n    if (st.muestras.length > 21) st.muestras.shift();\n    st.conteo++;\n    st.valor = mediana(st.muestras);\n    return true;\n}\n// --- Lectura tolerante del payload de metro/paradas ---\nfunction normaliza(k) {\n    return String(k).toLowerCase().normalize(\"NFD\").replace(/[\\u0300-\\u036f]/g, \"\")\n        .replace(/[^a-z0-9]/g, \"\");\n}\nfunction aMinutos(v) {\n    if (v === null || v === undefined) return null;\n    if (typeof v === \"object\") return aMinutos(v.proximo !== undefined ? v.proximo : v.minutos);\n    const n = typeof v === \"number\" ? v : parseFloat(String(v).replace(\",\", \".\"));\n    return isFinite(n) && n >= 0 && n <= 60 ? n : null;\n}\nfunction minutosDe(payload, estacion, dir) {\n    const est = normaliza(estacion);\n    const patrones = [est + dir + \"proximo\", est + \"proximo\" + dir, dir + est + \"proximo\",\n        est + dir, \"sentido\" + dir + est, dir + est];\n    const buscar = (obj) => {\n        if (!obj || typeof obj !== \"object\") return undefined;\n        const mapa = {};\n        for (const k of Object.keys(obj)) mapa[normaliza(k)] = obj[k];\n        for (const p of patrones) if (mapa[p] !== undefined) return mapa[p];\n        // anidado por estacion: { mendez_nunez: { armilla: {proximo: 3} } }\n        const porEst = mapa[est];\n        if (porEst && typeof porEst === \"object\") {\n            const sub = {};\n            for (const k of Object.keys(porEst)) sub[normaliza(k)] = porEst[k];\n            for (const p of [dir + \"proximo\", \"proximo\" + dir, dir]) {\n                if (sub[p] !== undefined) return sub[p];\n            }\n        }\n        // anidado por sentido: { armilla: { mendez_nunez: 3 } }\n        for (const claveDir of [dir, \"sentido\" + dir]) {\n            const porDir = mapa[claveDir];\n            if (porDir && typeof porDir === \"object\" && !Array.isArray(porDir)) {\n                const sub = {};\n                for (const k of Object.keys(porDir)) sub[normaliza(k)] = porDir[k];\n                if (sub[est] !== undefined) return sub[est];\n            }\n        }\n        return undefined;\n    };\n    let v = buscar(payload);\n    if (v === undefined) {\n        for (const clave of [\"paradas\", \"estaciones\", \"data\", \"datos\"]) {\n            const cont = payload[clave];\n            if (Array.isArray(cont)) {\n                const fila = cont.find((f) => f && typeof f === \"object\" &&\n                    [f.nombre, f.estacion, f.parada, f.name, f.clave]\n                        .some((n) => n !== undefined && normaliza(n) === est));\n                if (fila) { v = buscar(fila); if (v !== undefined) break; }\n            } else if (cont && typeof cont === \"object\") {\n                v = buscar(cont); if (v !== undefined) break;\n            }\n        }\n    }\n    return aMinutos(v);\n}\nfunction fechaDe(payload) {\n    const f = payload.Fecha !== undefined ? payload.Fecha\n        : (payload.fecha !== undefined ? payload.fecha : payload.timestamp);\n    if (f === undefined || f === null) return null;\n    if (typeof f === \"number\") return f < 1e12 ? f * 1000 : f;\n    const t = Date.parse(f);\n    return isFinite(t) ? t : null;\n}\n// --- Proceso principal ---\nlet payload = msg.payload;\nif (typeof payload === \"string\") { try { payload = JSON.parse(payload); } catch (e) { return null; } }\nif (!payload || typeof payload !== \"object\") return null;\nconst t = fechaDe(payload) || Date.now();\nconst minutos = { armilla: [], albolote: [] };\nfor (const dir of [\"armilla\", \"albolote\"]) {\n    minutos[dir] = ESTACIONES.map((est) => minutosDe(payload, est, dir));\n}\nif (minutos.armilla.every((m) => m === null) && minutos.albolote.every((m) => m === null)) return null;\nconst firma = t + \"|\" + minutos.armilla.join(\",\") + \"|\" + minutos.albolote.join(\",\");\nlet e = leerEstado();\nif (!e || e.version !== 1) { e = estadoNuevo(); sembrar(e); }\nif (firma === e.ultimaFirma) return null; // mismo dato republicado\ne.ultimaFirma = firma;\n// Hueco grande o reloj hacia atras: no inventar llegadas/salidas.\nif (!e.ultimoT || t - e.ultimoT > 240000 || t < e.ultimoT) {\n    e.prev = { armilla: [], albolote: [] };\n    e.ceroDesde = { armilla: [], albolote: [] };\n    e.llegadaObservada = { armilla: [], albolote: [] };\n    e.colas = { armilla: ESTACIONES.map(() => []), albolote: ESTACIONES.map(() => []) };\n}\ne.ultimoT = t;\n\nfor (const dir of [\"armilla\", \"albolote\"]) {\n    const paso = dir === \"armilla\" ? 1 : -1;\n    ESTACIONES.forEach((est, i) => {\n        const val = minutos[dir][i];\n        const prev = e.prev[dir][i];\n        if (val === 0 && prev !== 0) {\n            const observada = prev !== undefined && prev !== null && prev > 0;\n            e.ceroDesde[dir][i] = t;\n            e.llegadaObservada[dir][i] = observada;\n            if (observada) {\n                e.colas[dir][i].push(t);\n                const anterior = i - paso;\n                if (anterior >= 0 && anterior < ESTACIONES.length) {\n                    const tramo = Math.min(i, anterior);\n                    const esperado = ESPERADO_SEG[tramo];\n                    const min = Math.max(25, esperado * 0.35);\n                    const max = Math.min(600, esperado * 2.2 + 120);\n                    const cola = e.colas[dir][anterior];\n                    while (cola.length && t - cola[0] > max * 1000) cola.shift();\n                    // Emparejar por orden: entre las llegadas anteriores\n                    // plausibles, la de duracion mas cercana a lo esperado;\n                    // las mas viejas que ella se dan por perdidas.\n                    let mejor = -1, mejorDif = Infinity;\n                    cola.forEach((t0, idx) => {\n                        const dur = (t - t0) / 1000;\n                        if (dur >= min && dur <= max && Math.abs(dur - esperado) < mejorDif) {\n                            mejorDif = Math.abs(dur - esperado); mejor = idx;\n                        }\n                    });\n                    if (mejor >= 0) {\n                        const dur = (t - cola[mejor]) / 1000;\n                        cola.splice(0, mejor + 1);\n                        aprender(e.stats[\"tramos_\" + dir][tramo], dur, min, max);\n                    }\n                }\n            }\n        } else if (val !== 0 && prev === 0) {\n            if (val !== null && e.llegadaObservada[dir][i] && e.ceroDesde[dir][i]) {\n                const dur = (t - e.ceroDesde[dir][i]) / 1000;\n                const terminal = i === 0 || i === ESTACIONES.length - 1;\n                aprender(e.stats[\"paradas_\" + dir][i], dur, 0, terminal ? 900 : 240);\n            }\n            e.ceroDesde[dir][i] = null;\n            e.llegadaObservada[dir][i] = false;\n        }\n        e.prev[dir][i] = val;\n    });\n    // Limpiar colas viejas (trenes que nunca llegaron a verse)\n    e.colas[dir] = e.colas[dir].map((cola) => cola.filter((t0) => t - t0 <= 900000));\n}\nguardarEstado(e);\n\nconst salida = { actualizado: new Date(t).toISOString(), estaciones: ESTACIONES };\nfor (const dir of [\"armilla\", \"albolote\"]) {\n    for (const tipo of [\"tramos\", \"paradas\"]) {\n        const stats = e.stats[tipo + \"_\" + dir];\n        salida[tipo + \"_\" + dir] = stats.map((st) => st.valor === null ? null : Math.round(st.valor));\n        salida[\"conteos_\" + tipo + \"_\" + dir] = stats.map((st) => st.conteo);\n        salida[\"descartados_\" + tipo + \"_\" + dir] = stats.map((st) => st.descartados);\n    }\n}\nconst msgAprendido = { topic: \"metro/aprendido\", payload: salida, retain: true, qos: 1 };\nreturn [msgAprendido, msg];\n",
+  "outputs": 3,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": []
+ },
+ {
+  "id": "ad3aca4decc4b274",
+  "type": "mqtt out",
+  "z": "daa1dd97cb50bc39",
+  "name": "Publicar lo aprendido (retenido)",
+  "x": 900,
+  "y": 120,
+  "wires": [],
+  "topic": "metro/aprendido",
+  "qos": "1",
+  "retain": "true",
+  "respTopic": "",
+  "contentType": "",
+  "userProps": "",
+  "correl": "",
+  "expiry": "",
+  "broker": "f582d553c9717b21"
+ },
+ {
+  "id": "77fbcb8315a1f4b1",
+  "type": "function",
+  "z": "daa1dd97cb50bc39",
+  "name": "Preparar descubrimiento HA",
+  "x": 560,
+  "y": 260,
+  "wires": [
+   [
+    "a7cdb2e75d47e955"
+   ]
+  ],
+  "func": "\n// Descubrimiento MQTT de Home Assistant: sensor.metro_aprendido con\n// todo el JSON de metro/aprendido como atributos (la tarjeta lo lee).\nmsg.topic = \"homeassistant/sensor/metro_aprendido/config\";\nmsg.retain = true;\nmsg.qos = 1;\nmsg.payload = {\n    name: \"Metro aprendido\",\n    unique_id: \"metro_aprendido\",\n    object_id: \"metro_aprendido\",\n    state_topic: \"metro/aprendido\",\n    value_template: \"{{ value_json.actualizado }}\",\n    device_class: \"timestamp\",\n    json_attributes_topic: \"metro/aprendido\",\n    icon: \"mdi:subway-variant\",\n    device: { identifiers: [\"metro_granada\"], name: \"Metro de Granada\",\n              manufacturer: \"Eloypripan\", model: \"Aprendizaje de tiempos\" }\n};\nreturn msg;\n",
+  "outputs": 1,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": []
+ },
+ {
+  "id": "a7cdb2e75d47e955",
+  "type": "mqtt out",
+  "z": "daa1dd97cb50bc39",
+  "name": "Publicar descubrimiento HA",
+  "x": 900,
+  "y": 260,
+  "wires": [],
+  "topic": "homeassistant/sensor/metro_aprendido/config",
+  "qos": "1",
+  "retain": "true",
+  "respTopic": "",
+  "contentType": "",
+  "userProps": "",
+  "correl": "",
+  "expiry": "",
+  "broker": "f582d553c9717b21"
+ },
+ {
+  "id": "2ce996208072566c",
+  "type": "inject",
+  "z": "daa1dd97cb50bc39",
+  "name": "Al arrancar, anunciar el sensor",
+  "x": 260,
+  "y": 260,
+  "wires": [
+   [
+    "77fbcb8315a1f4b1"
+   ]
+  ],
+  "props": [
+   {
+    "p": "payload"
+   },
+   {
+    "p": "topic",
+    "vt": "str"
+   }
+  ],
+  "repeat": "",
+  "crontab": "",
+  "once": true,
+  "onceDelay": 5,
+  "topic": "",
+  "payload": "",
+  "payloadType": "date"
+ },
+ {
+  "id": "cbc92d250f8522a4",
+  "type": "mqtt in",
+  "z": "daa1dd97cb50bc39",
+  "name": "Lo aprendido retenido (semilla)",
+  "x": 260,
+  "y": 360,
+  "wires": [
+   [
+    "1ea0ba5abf48d001"
+   ]
+  ],
+  "topic": "metro/aprendido",
+  "qos": "1",
+  "datatype": "json",
+  "broker": "f582d553c9717b21",
+  "nl": false,
+  "rap": true,
+  "rh": 0,
+  "inputs": 0
+ },
+ {
+  "id": "1ea0ba5abf48d001",
+  "type": "function",
+  "z": "daa1dd97cb50bc39",
+  "name": "Recuperar semilla al rearrancar",
+  "x": 560,
+  "y": 360,
+  "wires": [
+   [
+    "e2d00a4d84ca8d05"
+   ]
+  ],
+  "func": "\n// Si el contexto se perdio al rearrancar, el retenido metro/aprendido\n// queda como semilla: el aprendizaje recupera valor y conteo de ahi.\nlet p = msg.payload;\nif (typeof p === \"string\") { try { p = JSON.parse(p); } catch (e) { return null; } }\nif (!p || typeof p !== \"object\") return null;\nconst total = [\"conteos_tramos_armilla\", \"conteos_tramos_albolote\"]\n    .reduce((a, k) => a + (p[k] || []).reduce((x, n) => x + (n || 0), 0), 0);\nif (total > 0) global.set(\"metroAprendidoSemilla\", p);\nmsg.payload = { semilla_tramos: total };\nreturn msg;\n",
+  "outputs": 1,
+  "timeout": 0,
+  "noerr": 0,
+  "initialize": "",
+  "finalize": "",
+  "libs": []
+ },
+ {
+  "id": "e2d00a4d84ca8d05",
+  "type": "debug",
+  "z": "daa1dd97cb50bc39",
+  "name": "Ver lo aprendido",
+  "x": 900,
+  "y": 360,
+  "wires": [],
+  "active": true,
+  "tosidebar": true,
+  "console": false,
+  "tostatus": false,
+  "complete": "payload",
+  "targetType": "msg",
+  "statusVal": "",
+  "statusType": "auto"
+ },
+ {
+  "id": "f582d553c9717b21",
+  "type": "mqtt-broker",
+  "name": "Broker MQTT (elige el tuyo)",
+  "server": "localhost",
+  "port": "1883",
+  "clientid": "",
+  "autoConnect": true,
+  "usetls": false,
+  "protocolVersion": "4",
+  "keepalive": "60",
+  "cleansession": true,
+  "birthTopic": "",
+  "birthQos": "0",
+  "birthRetain": "false",
+  "birthPayload": "",
+  "closeTopic": "",
+  "closeQos": "0",
+  "closeRetain": "false",
+  "closePayload": "",
+  "willTopic": "",
+  "willQos": "0",
+  "willRetain": "false",
+  "willPayload": "",
+  "userProps": "",
+  "sessionExpiry": ""
+ }
+]
