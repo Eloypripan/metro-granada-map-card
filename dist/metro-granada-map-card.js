@@ -1330,7 +1330,51 @@ function terminalArrivalMin(minsNow, terminal) {
   const segmentMin = Math.abs(model.cum[idx] - model.cum[prevIdx]);
   return prev + segmentMin;
 }
-function terminalWaitingInfo(minsNow) {
+// Una salida por cuenta atras: en cuanto un metro sale de una
+// terminal (o ya va por el primer tramo con la siguiente estacion
+// marcando el adelanto o menos), esa cuenta atras queda servida.
+// Mientras la siguiente estacion no vuelva a marcar mas que el
+// adelanto (la cuenta del siguiente metro), no se genera otro
+// esperando separado para la misma salida ni sale un segundo
+// detras del primero. Sin esto, tras salir uno el siguiente
+// refresco volvia a generar un esperando con la misma cuenta
+// (Juncaril 3, 2, 1...) que intentaba salir detras: trenes de
+// sobra en la terminal.
+function terminalCountdownServed(served, terminal, minsNow) {
+  if (!served || !served[terminal] || !minsNow) return false;
+  const outDir = oppositeDir(terminal);
+  const next = minsNow[outDir] &&
+    minsNow[outDir][terminalNextIdx(terminal)];
+  return next !== null && next !== undefined && isFinite(next) &&
+    next <= terminalDepartureLeadMin(terminal);
+}
+function updateTerminalDepartureServed(served, minsNow, trainsByDir) {
+  served = served || {};
+  for (const terminal of ["albolote", "armilla"]) {
+    const outDir = oppositeDir(terminal);
+    const next = minsNow && minsNow[outDir] &&
+      minsNow[outDir][terminalNextIdx(terminal)];
+    if (next === null || next === undefined || !isFinite(next)) continue;
+    if (next > terminalDepartureLeadMin(terminal)) {
+      // Cuenta nueva: se rearma la salida de esta terminal.
+      served[terminal] = false;
+      continue;
+    }
+    // Ya hay un metro saliendo/salido por el primer tramo con
+    // esta cuenta atras: es la salida de esta cuenta, servida.
+    const model = modelFor(outDir);
+    const termS = terminalS(terminal, model);
+    const segMin = Math.abs(model.cum[terminalNextIdx(terminal)] - termS);
+    const alreadyOut = ((trainsByDir && trainsByDir[outDir]) || [])
+      .some((tr) => !tr._sentToDepot &&
+        !(tr.turnaround && tr.turnaroundPhase !== "departed") &&
+        Math.abs((tr.u !== undefined ? tr.u : tr.shown) - termS) <=
+          segMin + 0.35);
+    if (alreadyOut) served[terminal] = true;
+  }
+  return served;
+}
+function terminalWaitingInfo(minsNow, served) {
   const out = [];
   if (!minsNow) return out;
   for (const terminal of ["albolote", "armilla"]) {
@@ -1388,7 +1432,10 @@ function terminalWaitingInfo(minsNow) {
     const separateArriving = hasArrival && hasDeparture &&
       departureFuture && arrival > 0 &&
       arrival + turnaroundMin > departure + 0.01 &&
-      alboloteGenerationDue;
+      alboloteGenerationDue &&
+      // Si ya salio un metro para esta cuenta atras, el separado
+      // sobra: no generar otro esperando para la misma salida.
+      !terminalCountdownServed(served, terminal, minsNow);
     if ((hasArrival && arrival <= 0 &&
           (!hasDeparture || departure > 0.25)) ||
         (hasDeparture && departure > 0.25 && !hasArrival) ||
@@ -1533,6 +1580,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
       this._lastServiceCount = 0;
     }
     this._cerrilloTransferredAt = [];
+    // Salida ya servida por terminal en la cuenta atras actual.
+    if (!this._terminalDepartureServed) {
+      this._terminalDepartureServed = { albolote: false, armilla: false };
+    }
     this._render();
   }
   set hass(hass) {
@@ -1759,6 +1810,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
       const st0 = this._hass.states[this._config["entity_" + dir]];
       minsNow[dir] = parseMinutes(st0 && st0.attributes);
     }
+    // Rearmar al subir la cuenta por encima del adelanto y
+    // detectar la salida ya servida (metro por el primer tramo).
+    this._terminalDepartureServed = updateTerminalDepartureServed(
+      this._terminalDepartureServed, minsNow, this._trains);
     if (isNoService(minsNow.albolote, minsNow.armilla)) {
       if (!this._noServiceSince) this._noServiceSince = now;
     } else {
@@ -2118,8 +2173,20 @@ class MetroGranadaMapCard extends HTMLElementBase {
       const occupiedBeforeWaiting = ["albolote", "armilla"].reduce(
         (n, dir) => n + this._trains[dir]
           .filter((tr) => !tr.ghostSince).length, 0);
+      // Tras emparejar: si el saliente ya nacio/va por el primer
+      // tramo con esta cuenta, queda servida y no se genera otro.
+      this._terminalDepartureServed = updateTerminalDepartureServed(
+        this._terminalDepartureServed, minsNow, this._trains);
+      for (const terminal of ["albolote", "armilla"]) {
+        if (!terminalCountdownServed(
+            this._terminalDepartureServed, terminal, minsNow)) continue;
+        for (const tr of terminalWaitingAt(this._trains, terminal)) {
+          tr.terminalDepartureArmed = false;
+        }
+      }
       let discoveredWaiting = 0;
-      for (const info of terminalWaitingInfo(minsNow)) {
+      for (const info of terminalWaitingInfo(
+          minsNow, this._terminalDepartureServed)) {
         const outList = this._trains[info.outDir];
         const inList = this._trains[info.arrivalDir];
         const existingIdx = outList.findIndex((tr) => tr.turnaround &&
@@ -2451,9 +2518,18 @@ class MetroGranadaMapCard extends HTMLElementBase {
                 isFinite(nextOutMin) &&
                 nextOutMin > terminalDepartureLeadMin(tr.turnaroundFrom, modelT)) {
               delete tr.terminalDepartureArmed;
+              if (this._terminalDepartureServed) {
+                this._terminalDepartureServed[tr.turnaroundFrom] = false;
+              }
             }
             const departureDue = terminalDepartureDue(tr, minsNow, modelT);
+            // Cuenta atras ya servida por el metro que salio: este
+            // no intenta salir detras, ni siquiera reclamado por
+            // el objetivo reconstruido de esa misma salida.
+            const countdownServed = terminalCountdownServed(
+              this._terminalDepartureServed, tr.turnaroundFrom, minsNow);
             if (!(tr.turnaroundPhase === "dwell" && !segmentBlocked &&
+                  !countdownServed &&
                   ((tr.turnaroundClaimed && turnaroundReady(tr, now)) ||
                    departureDue))) {
               if (!tr.marker) {
@@ -2473,6 +2549,9 @@ class MetroGranadaMapCard extends HTMLElementBase {
             // contrario. El segundo esperando no sale con la
             // misma cuenta atras.
             beginTerminalDeparture(tr, now, modelT);
+            this._terminalDepartureServed =
+              this._terminalDepartureServed || {};
+            this._terminalDepartureServed[tr.turnaroundFrom] = true;
             for (const other of this._trains[dir]) {
               if (other !== tr && isTerminalWaitingTrain(other) &&
                   other.turnaroundFrom === tr.turnaroundFrom) {
@@ -2643,6 +2722,7 @@ if (typeof module !== "undefined" && module.exports) {
     canClaimTurnaround, loadTurnaroundLearned,
     terminalWaitingInfo, terminalDepartureMin, terminalArrivalMin,
     terminalNextIdx, terminalDepartureLeadMin, terminalDepartureDue,
+    terminalCountdownServed, updateTerminalDepartureServed,
     beginTerminalDeparture,
     isTerminalWaitingTrain, countTerminalWaiting,
     makeTerminalWaitingTrain, terminalWaitingCapacity,
