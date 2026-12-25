@@ -672,6 +672,88 @@ function ensureParkedDepotTrains(depot, serviceCount, wakeState, now,
   if (added.length) compactDepotSlots(depot);
   return added;
 }
+// ---- Conteo estabilizado (histeresis) ------------------------------
+// La reconstruccion oscila (10 -> 12 -> 11 en minutos) por huecos
+// «-» y duplicados momentaneos, y la cuenta de cocheras saltaba
+// detras. Reglas acordadas:
+// - Un tren nuevo no cuenta para el total ni para cocheras hasta
+//   confirmarse en 2 refrescos de datos (se pinta desde el primero).
+// - Un tren confirmado que desaparece sigue contando como fantasma
+//   unos minutos (ghostEligible, hasta GHOST_MAX_MS) y, si ni eso,
+//   la bajada del total tiene que sostenerse 2 refrescos antes de
+//   darlo por ido: no se retira/aparca nada por un solo refresco.
+// - El total suavizado solo se mueve si el cambio se sostiene, y
+//   como mucho de uno en uno: un salto de +-2 en un minuto no se
+//   cree de golpe, se reparte en refrescos sucesivos si persiste.
+// - El horario GTFS es la referencia de cuantos deberia haber: si
+//   un salto de +-2 se aleja del numero esperado GTFS mas que el
+//   total actual, se exige un refresco mas de confirmacion.
+// Al abrir la tarjeta (o volver de GTFS/cocheras) el primer conteo
+// es la base y cuenta entero, sin esperar confirmacion.
+const COUNT_CONFIRM_REFRESHES = 2;
+const COUNT_GTFS_JUMP_REFRESHES = 3;
+function createCountStabilizer() {
+  return { stable: null, candidate: null, candidateRefreshes: 0,
+    candidateSince: 0, lastRefreshKey: null };
+}
+// rawConfirmed: trenes confirmados ocupando flota fuera de cocheras
+// (circulando confirmados + fantasmas confirmados + esperando en
+// terminal). expectedGtfs: numero segun horario, o null sin GTFS.
+// refreshKey: identidad del refresco de datos (Fecha de la fuente);
+// llamadas repetidas con el mismo refresco no confirman nada.
+function updateCountStabilizer(state, rawConfirmed, now, expectedGtfs,
+    refreshKey) {
+  if (!state) return Math.max(0, Math.floor(rawConfirmed || 0));
+  const raw = Math.max(0, Math.floor(rawConfirmed || 0));
+  const at = now || Date.now();
+  if (state.stable === null || state.stable === undefined) {
+    state.stable = raw;
+    state.candidate = null; state.candidateRefreshes = 0;
+    state.lastRefreshKey = refreshKey;
+    return state.stable;
+  }
+  if (refreshKey !== null && refreshKey !== undefined &&
+      refreshKey === state.lastRefreshKey) return state.stable;
+  state.lastRefreshKey = refreshKey;
+  if (raw === state.stable) {
+    state.candidate = null; state.candidateRefreshes = 0;
+    return state.stable;
+  }
+  if (state.candidate === raw) state.candidateRefreshes++;
+  else {
+    state.candidate = raw; state.candidateRefreshes = 1;
+    state.candidateSince = at;
+  }
+  const jump = raw - state.stable;
+  let required = COUNT_CONFIRM_REFRESHES;
+  if (Math.abs(jump) >= 2 && expectedGtfs !== null &&
+      expectedGtfs !== undefined && isFinite(expectedGtfs) &&
+      Math.abs(raw - expectedGtfs) >= 2 &&
+      Math.abs(raw - expectedGtfs) >
+        Math.abs(state.stable - expectedGtfs)) {
+    required = COUNT_GTFS_JUMP_REFRESHES;
+  }
+  if (state.candidateRefreshes >= required) {
+    // De uno en uno: si el salto era de 2 y persiste, el siguiente
+    // refresco confirmado da el segundo paso.
+    state.stable += Math.max(-1, Math.min(1, jump));
+    if (state.stable === raw) {
+      state.candidate = null; state.candidateRefreshes = 0;
+    } else {
+      state.candidateRefreshes = required - 1;
+      state.candidateSince = at;
+    }
+  }
+  return state.stable;
+}
+// Tren confirmado para contar: visto en 2 refrescos, o esperando en
+// terminal (inferido de los minutos de la terminal, no un duplicado
+// de la reconstruccion), o fantasma de uno ya confirmado.
+function trainCountsForFleet(tr) {
+  if (!tr || tr._sentToDepot) return false;
+  if (isTerminalWaitingTrain(tr)) return true;
+  return (tr._seenRefreshes || 0) >= COUNT_CONFIRM_REFRESHES;
+}
 function isNoService(minAlbolote, minArmilla) {
   const none = (m) => !m || m.every((v) => v === null || v === undefined);
   return none(minAlbolote) && none(minArmilla);
@@ -1792,6 +1874,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
       this._gtfsMode = false;
       this._lastGtfsRefresh = 0;
     }
+    // Conteo estabilizado con histeresis (total/cocheras).
+    if (!this._countStabilizer) {
+      this._countStabilizer = createCountStabilizer();
+      this._stableServiceCount = null;
+      this._dataRefreshKey = null;
+      this._isNewDataRefresh = true;
+    }
     // Salida ya servida por terminal en la cuenta atras actual.
     if (!this._terminalDepartureServed) {
       this._terminalDepartureServed = { albolote: false, armilla: false };
@@ -2031,6 +2120,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
     }
     this._trains = { albolote: [], armilla: [] };
     this._markers = {};
+    // Al volver a vivo el primer conteo es la base, sin histeresis
+    // contra el numero del horario.
+    this._countStabilizer = createCountStabilizer();
+    this._stableServiceCount = null;
   }
   // Pintar los trenes segun horario GTFS en este instante. Se
   // llama al entrar en modo GTFS y desde _animate unas veces por
@@ -2164,6 +2257,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
       const stF = this._hass.states[this._config["entity_" + dir]];
       fechas[dir] = stF && (stF.attributes.Fecha || stF.state);
     }
+    // Identidad del refresco de datos: la Fecha de la fuente (o los
+    // minutos si no hay Fecha). hass llama a _updateData por
+    // cualquier cambio de estado; sin refresco nuevo no se confirma
+    // ningun tren ni se mueve el conteo estabilizado.
+    const refreshKey = (fechas.albolote || fechas.armilla)
+      ? `${fechas.albolote || ""}|${fechas.armilla || ""}`
+      : JSON.stringify([minsNow.albolote, minsNow.armilla]);
+    this._isNewDataRefresh = refreshKey !== this._dataRefreshKey;
+    this._dataRefreshKey = refreshKey;
     if (liveDataStale(minsNow, fechas, now)) {
       if (gtfsData) {
         const res = gtfsTrainsAt(gtfsData, now);
@@ -2409,6 +2511,12 @@ class MetroGranadaMapCard extends HTMLElementBase {
           shown: best ? best.shown : s,
           marker: best ? best.marker : null,
           _isNew: !best,
+          // Confirmacion para el conteo: nuevo = 1 refresco, aun no
+          // cuenta; emparejado otra vez = confirmado.
+          _seenRefreshes: best
+            ? (best._seenRefreshes || 1) +
+              (this._isNewDataRefresh ? 1 : 0)
+            : 1,
           cerrilloArrivedAt: best ? best.cerrilloArrivedAt : undefined,
           cerrilloDwellDone: best ? best.cerrilloDwellDone : undefined,
           createdAt: best ? (best.createdAt || now) : now,
@@ -2714,13 +2822,48 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // despertar de cocheras mira la suma, para que al salir el de
       // la terminal no despierte ademas uno de cocheras.
       assignTerminalWaitingSlots(this._trains);
-      this._lastTerminalWaitingCount = countTerminalWaiting(this._trains);
-      this._lastCirculatingCount = ["albolote", "armilla"].reduce(
+      // Conteo confirmado + histeresis: un tren nuevo (1 refresco)
+      // se pinta pero aun no cuenta para total/cocheras; un
+      // confirmado que desaparece sigue contando como fantasma
+      // unos minutos; y el total suavizado solo se mueve de uno
+      // en uno si el cambio se sostiene 2 refrescos (3 si un
+      // salto de +-2 se aleja del numero esperado segun GTFS).
+      // Al abrir (estabilizador sin base) todo lo pintado cuenta.
+      if (!this._countStabilizer) {
+        this._countStabilizer = createCountStabilizer();
+      }
+      if (this._countStabilizer.stable === null) {
+        for (const dir of ["albolote", "armilla"]) {
+          for (const tr of this._trains[dir]) {
+            tr._seenRefreshes = Math.max(tr._seenRefreshes || 0,
+              COUNT_CONFIRM_REFRESHES);
+          }
+        }
+      }
+      const waitingRaw = countTerminalWaiting(this._trains);
+      const confirmedOccupied = ["albolote", "armilla"].reduce(
         (n, dir) => n + this._trains[dir]
-          .filter((tr) => !tr.ghostSince &&
-            !isTerminalWaitingTrain(tr)).length, 0);
-      this._lastServiceCount = this._lastCirculatingCount +
-        this._lastTerminalWaitingCount;
+          .filter((tr) => trainCountsForFleet(tr)).length, 0);
+      let expectedGtfs = null;
+      if (gtfsData) {
+        // Referencia GTFS cacheada por minuto: cuantos deberia
+        // haber segun horario a esta hora.
+        const minuteKey = Math.floor(now / 60000);
+        if (this._gtfsExpectedMinute !== minuteKey) {
+          this._gtfsExpectedMinute = minuteKey;
+          this._gtfsExpectedCount =
+            gtfsTrainsAt(gtfsData, now).trains.length;
+        }
+        expectedGtfs = this._gtfsExpectedCount;
+      }
+      const stableTotal = updateCountStabilizer(
+        this._countStabilizer, confirmedOccupied, now, expectedGtfs,
+        this._dataRefreshKey);
+      this._stableServiceCount = stableTotal;
+      this._lastTerminalWaitingCount = Math.min(waitingRaw, stableTotal);
+      this._lastCirculatingCount = Math.max(0,
+        stableTotal - this._lastTerminalWaitingCount);
+      this._lastServiceCount = stableTotal;
       // Primer dato con servicio tras abrir: los que ya circulan o
       // esperan en terminal no estan en cocheras.
       if (this._depotWake && this._depotWake.baselinePending &&
@@ -2753,7 +2896,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
     this._updateStationMinuteLabels();
     const info = this.shadowRoot.getElementById("info");
     if (info) {
-      const n = this._trains.albolote.length + this._trains.armilla.length;
+      // Pie con el conteo estabilizado, no con el crudo que oscila.
+      const n = !this._depotMode && this._stableServiceCount !== null &&
+          this._stableServiceCount !== undefined
+        ? this._stableServiceCount
+        : this._trains.albolote.length + this._trains.armilla.length;
       info.textContent = this._depotMode
         ? `Sin servicio · ${this._depot.length} trenes en cocheras`
         : n
@@ -2845,6 +2992,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
     this._depotWake = createDepotWakeState(isDepotWakeTime(Date.now()));
     this._depotWake.fleetSize = getLearnedMaxFleet();
     this._lastServiceCount = 0;
+    // Vuelve el servicio: el primer conteo es la base (los trenes
+    // que salen de cocheras no esperan confirmacion de conteo).
+    this._countStabilizer = createCountStabilizer();
+    this._stableServiceCount = null;
   }
   _animateDepot(dtMin, now) {
     if (!this._depotMode) {
@@ -3211,6 +3362,8 @@ if (typeof module !== "undefined" && module.exports) {
     applyDepotWakeBaseline,
     startNextDepotExit, DEPOT_WAKE_CONFIRM_MS, DEPOT_WAKE_EXIT_INTERVAL_MS,
     isDepotWakeTime,
+    COUNT_CONFIRM_REFRESHES, COUNT_GTFS_JUMP_REFRESHES,
+    createCountStabilizer, updateCountStabilizer, trainCountsForFleet,
     COLOR_ARMILLA, COLOR_ALBOLOTE, COLOR_CERRILLO, cerrilloFlags,
     cerrilloTransferDue, nextDepotSlot, makeDepotTrain,
     oppositeDir, terminalS, terminalIdx, remainingToTerminal,
