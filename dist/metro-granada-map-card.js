@@ -201,7 +201,18 @@ function mergeClosePositions(positions, model, maxTimeGap) {
     // es largo y un azul recien salido (u~1,2) quedaba a menos
     // de 1,8 estaciones del siguiente tren ya por Vicuna
     // (u~5,6), asi que la fusion se lo tragaba y desaparecia.
-    if (last && stationIndexAt(p.s, model) - stationIndexAt(last.s, model) < MIN_TRAIN_STATIONS &&
+    // Nunca fusionar el que aun viene llegando a una terminal
+    // (giro en fase arriving, p. ej. entre Juncaril y Albolote)
+    // con el que ya sale de ella: son dos metros cruzandose en
+    // el tramo y la fusion hacia desaparecer uno. Tampoco un
+    // tren del primer tramo Albolote-Juncaril con el siguiente
+    // si les separa mas de 1,2 min de recorrido.
+    const arrivingTurn = (x) => !!(x && x.tr && x.tr.turnaround &&
+      x.tr.turnaroundPhase === "arriving");
+    const protectedPair = !!last && (arrivingTurn(p) !== arrivingTurn(last) ||
+      (Math.min(p.s, last.s) <= model.cum[1] && p.s - last.s > 1.2));
+    if (last && !protectedPair &&
+        stationIndexAt(p.s, model) - stationIndexAt(last.s, model) < MIN_TRAIN_STATIONS &&
         (maxTimeGap === undefined || p.s - last.s < maxTimeGap)) {
       const w = last.w + p.w;
       last.s = (last.s * last.w + p.s * p.w) / w;
@@ -228,8 +239,13 @@ function nearDataGap(u, direction, minutes, model) {
 function ghostEligible(train, direction, minutes, model, now) {
   const u = train.u !== undefined ? train.u : train.shown;
   const remaining = direction === "armilla" ? model.total - u : u;
-  if (remaining < 0.5) return false; // llego a terminal: desaparece de verdad
   if (train.ghostSince && now - train.ghostSince > GHOST_MAX_MS) return false;
+  // En el tramo Albolote-Juncaril ningun tren desaparece por un
+  // refresco sin su objetivo (hueco «-», implicacion unica
+  // descartada, salto de minutos): sigue como fantasma hasta
+  // reaparecer, llegar a Albolote o salir del tramo.
+  if (u <= model.cum[1] + 0.5) return true;
+  if (remaining < 0.5) return false; // llego a terminal: desaparece de verdad
   return nearDataGap(u, direction, minutes, model);
 }
 
@@ -255,11 +271,27 @@ function reconstruct(minutes, direction, model) {
     } else clusters.push({ items: [p], maxS: p.s });
   }
   const positions = clusters
-    .filter((c) => c.items.length >= 2 || c.items.some((p) => p.w >= 0.5))
     .map((c) => {
       const wsum = c.items.reduce((a, p) => a + p.w, 0);
-      return { s: c.items.reduce((a, p) => a + p.s * p.w, 0) / wsum, w: wsum };
+      return { s: c.items.reduce((a, p) => a + p.s * p.w, 0) / wsum,
+               w: wsum, n: c.items.length,
+               maxW: Math.max(...c.items.map((p) => p.w)) };
     })
+    // Una implicacion unica con minutos >=2 se descarta como
+    // ruido... salvo junto a una terminal: entre Juncaril y
+    // Albolote el que llega solo lo anuncia Albolote (Juncaril
+    // ya cuenta el siguiente), y al poner 2 su objetivo se
+    // caia, el tren se convertia en giro anticipado y luego
+    // nacia un duplicado al poner 1. Igual el que sale: solo
+    // lo anuncia Juncaril hasta pasar Vicuna.
+    .filter((p) => p.n >= 2 || p.maxW >= 0.5 ||
+      (p.s >= -1.1 && p.s <= model.cum[1] + 1) ||
+      (p.s >= model.total - 3.5 && p.s <= model.total + 0.75))
+    // Salida de Albolote: Juncaril 3 / Vicuna 6 implican s algo
+    // negativo y el objetivo se descartaba entero; se ancla a
+    // la terminal (ahi esta el metro esperando/saliendo).
+    .filter((p) => p.s >= -1.1 && p.s <= model.total + 0.75)
+    .map((p) => ({ s: Math.max(0, Math.min(model.total, p.s)), w: p.w }))
     .filter((p) => p.s >= 0 && p.s <= model.total);
   // Tope temporal algo mayor que el tramo mas largo (ceros
   // simultaneos en estaciones vecinas = mismo tren), pero sin
@@ -1165,6 +1197,15 @@ function turnaroundReady(tr, now) {
 function canClaimTurnaround(tr, targetS, dir, model) {
   if (!tr || !tr.turnaround || tr.turnaroundPhase === "departed") return false;
   if (oppositeDir(tr.turnaroundFrom) !== dir) return false;
+  // El que aun viene llegando (p. ej. entre Juncaril y Albolote)
+  // no reclama el tren que ya sale de la terminal: es otro metro
+  // cruzandose con el, y reclamarselo hacia desaparecer al que
+  // salia. Solo reclama ya parado en la terminal (dwell) o a
+  // punto de llegar.
+  if (tr.turnaroundPhase === "arriving") {
+    const u = tr.u !== undefined ? tr.u : tr.shown;
+    if (remainingToTerminal(u, tr.turnaroundFrom, model) > 0.35) return false;
+  }
   // Esperando inferido con salida anunciada aun lejana (p. ej. en
   // 9 min): el tren que ya va saliendo cerca de la terminal es el
   // anterior, no este. Solo reclama cuando su salida se acerca.
@@ -1711,7 +1752,8 @@ class MetroGranadaMapCard extends HTMLElementBase {
         this._trains[dir] = this._trains[dir]
           .filter((o) => !o._sentToDepot &&
             ((o.turnaround && o.turnaroundPhase !== "departed" &&
-              now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS) ||
+              (o.turnaroundPhase === "arriving" ||
+               now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS)) ||
              ghostEligible(o, dir, minutes, model0, now)))
           .map((o) => o.turnaround && o.turnaroundPhase !== "departed" ? o
             : ({ ...o, s: o.s + sign0 * (now - o.t) / 60000, t: now,
@@ -1725,10 +1767,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // Solo sentido Albolote puede terminar en Cerrillo de Maracena.
       const toCerrillo = dir === "albolote"
         ? cerrilloFlags(minutes, rawTargets, model) : rawTargets.map(() => false);
+      // Con la Fecha vieja el objetivo junto a Albolote se salia
+      // del rango y se descartaba (tren desaparecido entre
+      // Juncaril y Albolote): se ancla al extremo en vez de
+      // borrarlo; el emparejamiento/supresion de duplicados
+      // junto a la terminal decide si es el mismo metro.
       const targets = rawTargets
-        .map((s, i) => ({ s: dir === "armilla" ? s + ageMin : s - ageMin,
-                          toCerrillo: toCerrillo[i] }))
-        .filter((p) => p.s >= 0 && p.s <= model.total);
+        .map((s, i) => ({ s: Math.max(0, Math.min(model.total,
+                            dir === "armilla" ? s + ageMin : s - ageMin)),
+                          toCerrillo: toCerrillo[i] }));
       // Emparejar con trenes ya pintados para no saltar; se conserva su
       // reloj propio (u) para que un salto de datos no lo clave ni lo
       // haga retroceder: la correccion se reparte en _animate.
@@ -1766,14 +1813,22 @@ class MetroGranadaMapCard extends HTMLElementBase {
               sign * (s - ou) < -0.75) continue;
           const d = Math.abs(ou - s);
           const limit = oActiveTurn ? TERMINAL_CLAIM_MIN + 0.1 : 3;
-          if (best && bestActiveTurn && !oActiveTurn) continue;
+          // Prioridad del girado solo junto a la terminal: si el
+          // objetivo ya va por el tramo Albolote-Juncaril y hay
+          // un tren normal cerca de el, es ese tren, no el
+          // segundo esperando en Albolote reclamandoselo y
+          // dejando al saliente como fantasma duplicado.
+          const targetNearTerminal =
+            Math.abs(s - terminalS(oppositeDir(dir), model)) <= 1.0;
+          if (best && bestActiveTurn && !oActiveTurn &&
+              targetNearTerminal) continue;
           // Con 2 esperando en la terminal, el que lleva mas tiempo
           // esperando reclama la primera salida; el otro se queda.
           const earlierWaiting = oActiveTurn && best && bestActiveTurn &&
             (o.turnaroundSince || o.turnaroundCreatedAt || 0) <
             (best.turnaroundSince || best.turnaroundCreatedAt || 0);
           if (d < limit && (best === null || d < bd ||
-              (oActiveTurn && !bestActiveTurn) ||
+              (oActiveTurn && !bestActiveTurn && targetNearTerminal) ||
               (earlierWaiting && d <= bd + 0.01))) {
             bd = d; best = o; bestActiveTurn = oActiveTurn;
           }
@@ -1803,7 +1858,8 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // un refresco deje de implicarla.
           toCerrillo: endsCerrillo || !!(best && best.toCerrillo &&
             dir === "albolote" && u0 > cerrilloU - 1),
-          u: capBeforeNextStation(u0, dir, minutes, model),
+          u: Math.max(0, Math.min(model.total,
+             capBeforeNextStation(u0, dir, minutes, model))),
           shown: best ? best.shown : s,
           marker: best ? best.marker : null,
           _isNew: !best,
@@ -1830,6 +1886,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
             ? best.terminalWaitingSlot : undefined,
           _colorShown: best ? best._colorShown : undefined,
           _tooltipShown: best ? best._tooltipShown : undefined,
+          // La retencion ante la siguiente estacion sobrevive al
+          // refresco: si se perdia, heldSince se reiniciaba en
+          // cada dato y la salvaguarda de 90 s / minutos que
+          // vuelven a subir nunca liberaba al tren clavado
+          // antes de Juncaril/Albolote.
+          heldIdx: best ? best.heldIdx : undefined,
+          heldSince: best ? best.heldSince : undefined,
+          heldMinMinutes: best ? best.heldMinMinutes : undefined,
+          exemptIdx: best ? best.exemptIdx : undefined,
         };
       }).filter((tr) => {
         // Si el terminador ya salio a cocheras pero la fuente aun lo
@@ -1843,12 +1908,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
         // ambas terminales pueden esperar 2: si solo hay uno
         // esperando, el que viene llegando es el segundo y no se
         // suprime.
+        const waitingOpposite = this._trains[oppositeDir(dir)]
+          .filter((o) => o.turnaround &&
+            o.turnaroundFrom === dir &&
+            o.turnaroundPhase !== "departed").length;
         if (tr._isNew &&
-            remainingToTerminal(tr.s, dir, model) <= 0.9 &&
-            this._trains[oppositeDir(dir)].filter((o) => o.turnaround &&
-              o.turnaroundFrom === dir &&
-              o.turnaroundPhase !== "departed").length >=
-              terminalWaitingCapacity(dir)) {
+            ((remainingToTerminal(tr.s, dir, model) <= 0.35 &&
+              waitingOpposite >= 1) ||
+             (remainingToTerminal(tr.s, dir, model) <= 0.9 &&
+              waitingOpposite >= terminalWaitingCapacity(dir)))) {
           return false;
         }
         return true;
@@ -1868,14 +1936,17 @@ class MetroGranadaMapCard extends HTMLElementBase {
         .filter((o) => !used.has(o) && !o._sentToDepot &&
           (!o.turnaround || o.turnaroundPhase === "departed") &&
           ghostEligible(o, dir, minutes, model, now))
-        .map((o) => ({ ...o, _ghostOf: o,
+        .map((o) => ({ ...o, _ghostOf: o, _isNew: false,
                        s: o.s + sign * (now - o.t) / 60000, t: now,
                        ghostSince: o.ghostSince || now }));
       // Girado en terminal aun sin tren saliente que reclamar:
-      // se queda parado en la terminal esperando su salida.
+      // se queda parado en la terminal esperando su salida. El
+      // que aun viene llegando no caduca: entre Juncaril y
+      // Albolote no desaparece aunque lleve mucho en giro.
       const waiting = old.filter((o) => !used.has(o) && o.turnaround &&
         o.turnaroundPhase !== "departed" && !o._sentToDepot &&
-        now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS);
+        (o.turnaroundPhase === "arriving" ||
+         now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS));
       // Desaparece cerca de su destino (los minutos ya cuentan el
       // tren siguiente): gira en terminal en vez de esfumarse. Si
       // el saliente ya nacio como duplicado en el otro sentido
@@ -1883,12 +1954,17 @@ class MetroGranadaMapCard extends HTMLElementBase {
       const oppDir = oppositeDir(dir);
       if (!minsNow[oppDir].every((m) => m === null)) {
         for (const o of old) {
+          const ou0 = o.u !== undefined ? o.u : o.shown;
           if (used.has(o) || o._sentToDepot ||
               (o.turnaround && o.turnaroundPhase !== "departed") ||
-              o.toCerrillo || ghosts.some((g) => g._ghostOf === o)) {
+              // Terminador de Cerrillo solo se excluye cerca de
+              // Cerrillo; si ya va entre Juncaril y Albolote gira
+              // en la terminal como los demas, no desaparece.
+              (o.toCerrillo && ou0 > cerrilloU - 1) ||
+              ghosts.some((g) => g._ghostOf === o)) {
             continue;
           }
-          const ou = o.u !== undefined ? o.u : o.shown;
+          const ou = ou0;
           if (remainingToTerminal(ou, dir, model) > TERMINAL_CONVERT_MIN) continue;
           const turned = makeTurnaroundTrain(o, dir, now);
           // Pero si ya hay otro esperando en esa terminal (en
@@ -1897,13 +1973,18 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // Si ya esperan los 2, este seria un tercero: se funde
           // con el saliente duplicado como antes.
           const alreadyWaiting = terminalWaitingAt(this._trains, dir).length;
-          const dupIdx = alreadyWaiting > 0 &&
-              alreadyWaiting < terminalWaitingCapacity(dir)
+          // Solo es duplicado fundible si ambos estan pegados a
+          // la terminal: el saliente ya entre Albolote y
+          // Juncaril es otro metro cruzandose con el que llega,
+          // y fundirlo lo hacia desaparecer del tramo.
+          const dupIdx = (alreadyWaiting > 0 &&
+              alreadyWaiting < terminalWaitingCapacity(dir)) ||
+              remainingToTerminal(ou, dir, model) > 0.5
             ? -1
             : this._trains[oppDir].findIndex((x) =>
               !x.turnaround && !x._sentToDepot &&
               Math.abs((x.u !== undefined ? x.u : x.shown) -
-                terminalS(dir, model)) <= 1.5 &&
+                terminalS(dir, model)) <= 0.5 &&
               now - (x.createdAt || now) < 180000);
           if (dupIdx >= 0) {
             const dup = this._trains[oppDir][dupIdx];
@@ -1930,9 +2011,12 @@ class MetroGranadaMapCard extends HTMLElementBase {
           w: tr.turnaround && tr.turnaroundPhase !== "departed"
             ? 2 : tr.ghostSince ? 0.4 : 1, tr })), model, 2.5)
         .map((p) => p.tr || rest[0])
+        // Duplicado recien nacido pegado a la terminal donde ya
+        // espera uno: se suprime. Pero no en todo el tramo
+        // Albolote-Juncaril (1,8 estaciones llegaba hasta
+        // Vicuna): el saliente ya en el tramo es otro metro.
         .filter((tr) => !(tr._isNew && waitingDwell.some((w) =>
-          Math.abs(stationIndexAt(tr.u, model) -
-            stationIndexAt(w.u, model)) < MIN_TRAIN_STATIONS)));
+          Math.abs(tr.u - w.u) < 0.75)));
       this._trains[dir] = merged.concat(waitingDwell);
     }
     if (this._depotMode) {
@@ -1998,6 +2082,20 @@ class MetroGranadaMapCard extends HTMLElementBase {
               info.arrivalDir, modelIn) <= 1.0);
         const incoming = incomingIdx >= 0
           ? inList.splice(incomingIdx, 1)[0] : null;
+        // El objetivo anclado a la terminal (Juncaril 3 sentido
+        // Armilla) ya nacio como tren junto a ella en este mismo
+        // refresco: es este esperando, no otro metro. Se
+        // convierte en vez de crear un duplicado que luego
+        // quedaba como fantasma entre Albolote y Juncaril.
+        const bornIdx = !incoming ? outList.findIndex((tr) =>
+          !tr.turnaround && !tr._sentToDepot && tr._isNew &&
+          Math.abs((tr.u !== undefined ? tr.u : tr.shown) -
+            terminalS(info.terminal, modelFor(info.outDir))) <= 0.75) : -1;
+        if (bornIdx >= 0) {
+          outList[bornIdx] =
+            makeTerminalWaitingTrain(outList[bornIdx], info, now);
+          continue;
+        }
         outList.push(makeTerminalWaitingTrain(incoming, info, now));
         if (!incoming) {
           // Descubierto ya esperando: estaba contado como aparcado
