@@ -1924,7 +1924,23 @@ class MetroGranadaMapCard extends HTMLElementBase {
               remainingToTerminal(ou, dir, model) < 1.0 &&
               sign * (s - ou) < -0.75) continue;
           const d = Math.abs(ou - s);
-          const limit = oActiveTurn ? TERMINAL_CLAIM_MIN + 0.1 : 3;
+          // En el ultimo tramo hacia su terminal el objetivo puede
+          // quedar a mas de 3 min del tren pintado: entre Fernando
+          // y Armilla el tramo aprendido ya pasa de 3 min y, si el
+          // que va a Armilla espera en Fernando por el carril unico,
+          // su objetivo en Armilla quedaba fuera del limite, el
+          // tren se descartaba y nacia un duplicado en la estacion
+          // que luego retrocedia a Fernando. En la aproximacion a
+          // terminal (objetivo por delante, no el tren siguiente
+          // que viene detras) el limite cubre el tramo entero.
+          const approachSegMin = Math.abs(
+            model.cum[terminalIdx(dir)] -
+            model.cum[terminalNextIdx(dir)]);
+          const inTerminalApproach = !oActiveTurn &&
+            remainingToTerminal(ou, dir, model) <= approachSegMin + 0.35 &&
+            sign * (s - ou) >= -0.35;
+          const limit = oActiveTurn ? TERMINAL_CLAIM_MIN + 0.1
+            : inTerminalApproach ? approachSegMin + 1.25 : 3;
           // Prioridad del girado solo junto a la terminal: si el
           // objetivo ya va por el tramo Albolote-Juncaril y hay
           // un tren normal cerca de el, es ese tren, no el
@@ -1976,6 +1992,24 @@ class MetroGranadaMapCard extends HTMLElementBase {
           isFinite(nextOutMin) &&
           nextOutMin <= terminalDepartureLeadMin(originTerminal, model);
         if (bornDeparting) u0 = terminalS(originTerminal, model);
+        // Saliente de Armilla que nace ya dentro del tramo
+        // Fernando-Armilla (abrir la tarjeta con Fernando sentido
+        // Albolote en 2 o 1) mientras un metro viene hacia Armilla
+        // por ese mismo tramo: no nace cruzandose con el ni lo
+        // convierte en sentido Albolote a mitad de tramo. Nace
+        // parado en Armilla y el tope de entrada al carril unico
+        // lo retiene ahi hasta que el que viene llegue a la
+        // estacion y gire; solo entonces sale.
+        const bornHeldAtArmilla = !best && dir === "albolote" &&
+          inSingleTrack(u0, model) &&
+          (this._trains.armilla.some((o) => !o._sentToDepot &&
+             !(o.turnaround && o.turnaroundPhase === "dwell") &&
+             inSingleTrack(o.u !== undefined ? o.u : o.shown, model)) ||
+           old.some((o) => o.turnaround &&
+             o.turnaroundPhase === "arriving" &&
+             o.turnaroundFrom === "armilla" &&
+             inSingleTrack(o.u !== undefined ? o.u : o.shown, model)));
+        if (bornHeldAtArmilla) u0 = terminalS("armilla", model);
         const cappedU0 = Math.max(0, Math.min(model.total,
           capBeforeNextStation(u0, dir, minutes, model)));
         // Nacido ya en/pasada la siguiente estacion con minutos >0:
@@ -2015,7 +2049,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
             ? best.terminalWaitingSlot : undefined,
           terminalDepartureArmed: bestActiveTurn
             ? best.terminalDepartureArmed : undefined,
-          skipTerminalDwell: bornDeparting ||
+          skipTerminalDwell: bornDeparting || bornHeldAtArmilla ||
             !!(best && best.skipTerminalDwell) || undefined,
           _colorShown: best ? best._colorShown : undefined,
           _tooltipShown: best ? best._tooltipShown : undefined,
@@ -2105,7 +2139,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
             continue;
           }
           const ou = ou0;
-          if (remainingToTerminal(ou, dir, model) > TERMINAL_CONVERT_MIN) continue;
+          // El umbral cubre el ultimo tramo entero: entre Fernando
+          // y Armilla son mas de 3 min aprendidos, y con el umbral
+          // fijo de 2,6 el que esperaba en Fernando o venia por el
+          // tramo se esfumaba sin llegar a la estacion si sus
+          // minutos desaparecian. Convertido a giro en fase
+          // arriving sigue llegando con su color, espera en
+          // Fernando si el carril unico esta ocupado y solo gira
+          // ya parado en Armilla.
+          const convertSegMin = Math.abs(
+            model.cum[terminalIdx(dir)] -
+            model.cum[terminalNextIdx(dir)]);
+          if (remainingToTerminal(ou, dir, model) >
+              Math.max(TERMINAL_CONVERT_MIN, convertSegMin + 0.35)) continue;
           const turned = makeTurnaroundTrain(o, dir, now);
           // Pero si ya hay otro esperando en esa terminal (en
           // ambas pueden ser 2), el saliente junto a ella es el
@@ -2541,8 +2587,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
             // el objetivo reconstruido de esa misma salida.
             const countdownServed = terminalCountdownServed(
               this._terminalDepartureServed, tr.turnaroundFrom, minsNow);
+            // El que acaba de llegar se queda un minimo visible
+            // parado en la estacion girando antes de salir: sin
+            // esto, al pasar a dwell con Fernando ya en 3 o menos
+            // salia en el mismo frame en que llegaba y parecia
+            // convertirse en sentido Albolote sin haber llegado
+            // a Armilla. El esperando inferido descubierto ya en
+            // la terminal trae turnaroundSince en el pasado, asi
+            // que su salida a Fernando 3 no se retrasa.
+            const dwellVisible = tr.turnaroundPhase !== "dwell" ||
+              !tr.turnaroundSince ||
+              now - tr.turnaroundSince >= 20000;
             if (!(tr.turnaroundPhase === "dwell" && !segmentBlocked &&
-                  !countdownServed &&
+                  !countdownServed && dwellVisible &&
                   ((tr.turnaroundClaimed && turnaroundReady(tr, now)) ||
                    departureDue))) {
               if (!tr.marker) {
