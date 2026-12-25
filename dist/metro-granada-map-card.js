@@ -6,7 +6,12 @@
    con peso segun el conteo de muestras de cada tramo/parada.
    Coordenadas de estaciones y geometria de linea: OpenStreetMap
    (relacion 6776360, nodos station network="Metro de Granada"), 2026-12-24.
-   Posiciones estimadas, no GPS. */
+   Posiciones estimadas, no GPS.
+   Respaldo GTFS: si de dia dejan de llegar datos en vivo (Fecha
+   vieja o todo «-»), los trenes se pintan segun el horario GTFS
+   de /local/metro-gtfs.json (con respaldo en el repo de GitHub);
+   de noche o fuera de servicio GTFS manda a cocheras, y al volver
+   los datos en vivo la tarjeta vuelve sola a ellos. */
 const LEAFLET_CSS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
 const LEAFLET_JS = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
 let leafletPromise = null;
@@ -629,7 +634,8 @@ function ensureParkedDepotTrains(depot, serviceCount, wakeState, now,
   // animada (creditos o trenes nuevos sobre el pico) salen con el
   // despertar; el resto de anadidos se retira sin animar, empezando
   // por las plazas mas altas (ultimas filas de abajo).
-  const expectedExits = wakeState && wakeState.armed
+  const expectedExits = wakeState && wakeState.armed &&
+    isDepotWakeTime(at)
     ? (wakeState.credits || 0) + Math.max(0, count - (wakeState.peak || 0))
     : 0;
   let excess = inDepot - desiredInDepot - expectedExits;
@@ -674,6 +680,187 @@ function nightGraceMs(date) {
   const h = date.getHours();
   return (h >= 23 || h < 6) ? 30000 : 180000;
 }
+
+// ---- Respaldo GTFS -------------------------------------------------
+// Si de dia no hay actualizaciones en vivo (la Fecha de la fuente
+// pasa de 3 min o todo viene a «-» por fallo de la API), los trenes
+// se pintan segun el horario GTFS en vez de quedarse fantasmas o
+// irse a cocheras a los 3 min como si fuera fin de servicio. El
+// JSON se carga de /local/metro-gtfs.json y, si no esta, de la URL
+// raw del repo. Formato: patterns [direccion, [[offsetSec, stopId],
+// ...]] (direccion 0 = hacia Armilla, 1 = hacia Albolote; stopId
+// 1 = Albolote ... 26 = Armilla en orden de linea), services
+// {id: [[startSec, patternIdx], ...]} con startSec desde medianoche
+// del dia de servicio (puede pasar de 86400: viajes tras medianoche),
+// alias {id: idCanonico}, calendar {id: [lun..dom]} y exceptions
+// {YYYYMMDD: [ids]} que sustituyen al calendario de ese dia.
+// De noche o fuera de servicio segun el GTFS manda cocheras; al
+// volver datos en vivo se vuelve solo a ellos.
+const GTFS_LOCAL_URL = "/local/metro-gtfs.json";
+const GTFS_RAW_URL =
+  "https://raw.githubusercontent.com/Eloypripan/metro-granada-map-card/main/dist/metro-gtfs.json";
+const GTFS_STALE_MS = 3 * 60000;
+const GTFS_DWELL_SEC = 30;
+const GTFS_NEXT_SERVICE_MAX_SEC = 45 * 60;
+let gtfsData = null;
+let gtfsPromise = null;
+let gtfsLoadFailedAt = 0;
+function validGtfsData(d) {
+  return !!(d && Array.isArray(d.patterns) && d.patterns.length &&
+    d.services && typeof d.services === "object");
+}
+function loadGtfsData(urls, fetchImpl) {
+  if (gtfsData) return Promise.resolve(gtfsData);
+  if (gtfsPromise) return gtfsPromise;
+  // Sin reintentar en bucle si /local y el repo fallan: se espera
+  // unos minutos antes de volver a pedirlo.
+  if (Date.now() - gtfsLoadFailedAt < 5 * 60000) {
+    return Promise.resolve(null);
+  }
+  const doFetch = fetchImpl ||
+    (typeof fetch !== "undefined" ? fetch : null);
+  if (!doFetch) return Promise.resolve(null);
+  const list = (urls && urls.length ? urls : [GTFS_LOCAL_URL, GTFS_RAW_URL])
+    .filter(Boolean);
+  gtfsPromise = (async () => {
+    for (const url of list) {
+      try {
+        const res = await doFetch(url);
+        if (!res || (res.ok === false)) continue;
+        const data = await res.json();
+        if (validGtfsData(data)) {
+          gtfsData = data;
+          return data;
+        }
+      } catch (e) { /* probar la siguiente URL */ }
+    }
+    gtfsLoadFailedAt = Date.now();
+    return null;
+  })().then((data) => { gtfsPromise = null; return data; });
+  return gtfsPromise;
+}
+// ¿Han dejado de llegar datos en vivo? Todo «-» en ambos sentidos,
+// o la Fecha mas reciente de los dos sensores pasa de 3 min. Sin
+// Fecha legible pero con minutos se sigue en vivo: no hay con que
+// declarar la fuente caducada.
+function liveDataStale(minsNow, fechas, now) {
+  if (isNoService(minsNow && minsNow.albolote, minsNow && minsNow.armilla)) {
+    return true;
+  }
+  const ages = ["albolote", "armilla"]
+    .map((dir) => {
+      const t = fechas && fechas[dir] ? Date.parse(fechas[dir]) : NaN;
+      return isFinite(t) ? now - t : null;
+    })
+    .filter((v) => v !== null);
+  return ages.length > 0 && Math.min(...ages) > GTFS_STALE_MS;
+}
+function gtfsDateKey(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
+}
+function gtfsServiceIds(data, date) {
+  if (!validGtfsData(data)) return [];
+  const exceptions = data.exceptions || {};
+  let ids = exceptions[gtfsDateKey(date)];
+  if (!ids) {
+    // calendar semanal lunes..domingo.
+    const weekday = (date.getDay() + 6) % 7;
+    ids = Object.keys(data.calendar || {})
+      .filter((id) => (data.calendar[id] || [])[weekday]);
+  }
+  const alias = data.alias || {};
+  return [...new Set((ids || []).map((id) => alias[id] || id))]
+    .filter((id) => Array.isArray(data.services[id]));
+}
+// Posicion de un viaje GTFS a los elapsedSec de su salida: offset de
+// cada parada = llegada; parada de 30 s en las intermedias y al
+// llegar a destino, y marcha interpolada entre paradas. La salida
+// de origen es a su hora (startSec), sin sumar parada. Devuelve la
+// coordenada s (min desde Albolote, como el resto de la tarjeta).
+function gtfsTripPosition(pattern, elapsedSec, model) {
+  const stops = pattern && pattern[1];
+  if (!stops || !stops.length || !isFinite(elapsedSec)) return null;
+  const last = stops[stops.length - 1];
+  if (elapsedSec < 0 || elapsedSec > last[0] + GTFS_DWELL_SEC) return null;
+  const cumAt = (stopId) => model.cum[
+    Math.max(0, Math.min(STATIONS.length - 1, stopId - 1))];
+  for (let i = 0; i < stops.length; i++) {
+    const [off, stopId] = stops[i];
+    const next = stops[i + 1];
+    if (!next) {
+      return { s: cumAt(stopId), stopIdx: stopId - 1, dwelling: true };
+    }
+    if (elapsedSec < next[0]) {
+      const segSec = next[0] - off;
+      const dwellSec = i === 0 ? 0
+        : Math.min(GTFS_DWELL_SEC, Math.max(0, segSec - 5));
+      if (elapsedSec < off + dwellSec) {
+        return { s: cumAt(stopId), stopIdx: stopId - 1, dwelling: true };
+      }
+      const frac = (elapsedSec - off - dwellSec) /
+        Math.max(1, segSec - dwellSec);
+      return {
+        s: cumAt(stopId) + (cumAt(next[1]) - cumAt(stopId)) *
+          Math.max(0, Math.min(1, frac)),
+        stopIdx: stopId - 1, dwelling: false,
+      };
+    }
+  }
+  return { s: cumAt(last[1]), stopIdx: last[1] - 1, dwelling: true };
+}
+// Trenes GTFS en un instante: se miran el dia de servicio de hoy y
+// el de ayer, porque los viajes de madrugada llevan startSec > 24 h
+// en el servicio del dia anterior. nextInSec = segundos hasta la
+// proxima salida programada (para saber si aun es horario de
+// servicio aunque ahora mismo no circule ninguno).
+function gtfsTrainsAt(data, nowMs, models) {
+  const trains = [];
+  let nextInSec = null;
+  if (!validGtfsData(data)) return { trains, nextInSec };
+  const now = new Date(nowMs || Date.now());
+  for (const daysAgo of [1, 0]) {
+    const serviceDate = new Date(now.getFullYear(), now.getMonth(),
+      now.getDate() - daysAgo);
+    const secOfServiceDay = (now - serviceDate) / 1000;
+    for (const serviceId of gtfsServiceIds(data, serviceDate)) {
+      const trips = data.services[serviceId] || [];
+      trips.forEach(([startSec, patternIdx], tripIdx) => {
+        if (startSec > secOfServiceDay) {
+          const wait = startSec - secOfServiceDay;
+          if (nextInSec === null || wait < nextInSec) nextInSec = wait;
+          return;
+        }
+        const pattern = data.patterns[patternIdx];
+        if (!pattern) return;
+        const dir = pattern[0] === 0 ? "armilla" : "albolote";
+        const model = (models && models[dir]) || modelFor(dir);
+        const pos = gtfsTripPosition(pattern,
+          secOfServiceDay - startSec, model);
+        if (!pos) return;
+        const stops = pattern[1];
+        trains.push({
+          id: `gtfs:${gtfsDateKey(serviceDate)}:${serviceId}:` +
+            `${tripIdx}:${startSec}:${patternIdx}`,
+          dir, s: pos.s, stopIdx: pos.stopIdx, dwelling: pos.dwelling,
+          // Terminador de Cerrillo segun horario: sentido Albolote
+          // cuyo destino es la parada 6.
+          toCerrillo: dir === "albolote" &&
+            stops[stops.length - 1][1] === CERRILLO_IDX + 1,
+        });
+      });
+    }
+  }
+  return { trains, nextInSec };
+}
+// Dentro de horario de servicio GTFS: circulando alguno o con la
+// proxima salida cerca (antes del primer tren no se manda a
+// cocheras como si fuera noche cerrada). Fuera, cocheras.
+function gtfsInServiceWindow(result) {
+  return !!(result && (result.trains.length > 0 ||
+    (result.nextInSec !== null && result.nextInSec !== undefined &&
+     result.nextInSec <= GTFS_NEXT_SERVICE_MAX_SEC)));
+}
 // Despertar de cocheras: cada tren nuevo confirmado en servicio
 // libera la salida animada de UN aparcado. Se usa el maximo de
 // trenes en servicio (no cada aparicion suelta) para que un hueco
@@ -691,6 +878,15 @@ function nightGraceMs(date) {
 // nuevos que aparezcan despues con la tarjeta abierta.
 const DEPOT_WAKE_CONFIRM_MS = 15000;
 const DEPOT_WAKE_EXIT_INTERVAL_MS = 60000;
+// Las salidas animadas de cocheras solo son al principio del dia,
+// cuando empieza el servicio. Durante el resto del dia un tren
+// nuevo en servicio simplemente deja de contar como aparcado, sin
+// animar una salida de cocheras detras de el.
+function isDepotWakeTime(now) {
+  const d = now instanceof Date ? now : new Date(now || Date.now());
+  const h = d.getHours();
+  return h >= 5 && h < 10;
+}
 function createDepotWakeState(armed, baselinePending) {
   return { armed: !!armed, baselinePending: !!baselinePending,
     baselineDone: false, baselineRemoved: 0, fleetSize: 0,
@@ -742,6 +938,15 @@ function startNextDepotExit(depot) {
 function updateDepotWake(state, serviceCount, depot, now) {
   if (!state || !state.armed) return null;
   const count = Math.max(0, Math.floor(serviceCount || 0));
+  if (!isDepotWakeTime(now)) {
+    // Fuera del principio del dia no hay salidas animadas: se
+    // desarma y el pico sigue a los que circulan para que no
+    // quede credito guardado.
+    state.armed = false; state.credits = 0;
+    state.candidatePeak = 0; state.candidateSince = 0;
+    state.peak = Math.max(state.peak || 0, count);
+    return null;
+  }
   if (count > state.peak) {
     if (!state.candidateSince) state.candidateSince = now;
     state.candidatePeak = Math.max(state.candidatePeak, count);
@@ -1404,18 +1609,20 @@ function terminalWaitingInfo(minsNow, served) {
     // tiempo, ese mismo gira y forma la salida, sin crear otro. Y
     // al reves: salida despues de la llegada pero antes de
     // llegada+giro tambien es de un metro que ya esperaba.
-    // En Albolote esa generacion se hace cuando Juncaril sentido
-    // Armilla marca el adelanto aprendido (hoy 3), no antes: con
-    // Juncaril por encima aun no se genera el separado, y al
-    // marcar el adelanto se genera y empieza a andar en el mismo
-    // refresco. Si la salida viene anunciada en la propia
-    // terminal, el momento equivalente es que falte ~1 min.
+    // En ambas terminales esa generacion se hace cuando la
+    // siguiente estacion sentido salida marca el adelanto
+    // aprendido (hoy 3: Juncaril sentido Armilla en Albolote y
+    // Fernando sentido Albolote en Armilla), no antes: por encima
+    // del adelanto aun no se genera el separado, y al marcarlo se
+    // genera y empieza a andar en el mismo refresco. Si la salida
+    // viene anunciada en la propia terminal, el momento
+    // equivalente es que falte ~1 min.
     const turnaroundMin = turnaroundDwellMs(terminal) / 60000;
     const leadMin = terminalDepartureLeadMin(terminal);
     const nextOut = minsNow[outDir] &&
       minsNow[outDir][terminalNextIdx(terminal)];
     const terminalOut = minsNow[outDir] && minsNow[outDir][idx];
-    const alboloteGenerationDue = terminal !== "albolote" ||
+    const generationDue =
       (terminalOut !== null && terminalOut !== undefined &&
         isFinite(terminalOut)
         ? departure <= 1.25
@@ -1433,7 +1640,7 @@ function terminalWaitingInfo(minsNow, served) {
     const separateArriving = hasArrival && hasDeparture &&
       departureFuture && arrival > 0 &&
       arrival + turnaroundMin > departure + 0.01 &&
-      alboloteGenerationDue &&
+      generationDue &&
       // Si ya salio un metro para esta cuenta atras, el separado
       // sobra: no generar otro esperando para la misma salida.
       !terminalCountdownServed(served, terminal, minsNow);
@@ -1557,6 +1764,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
       entity_albolote: "sensor.metro_sentido_albolote",
       entity_armilla: "sensor.metro_sentido_armilla",
       entity_aprendido: "sensor.metro_aprendido",
+      gtfs_url: GTFS_LOCAL_URL, gtfs_fallback_url: GTFS_RAW_URL,
       height: "520px", zoom: 12,
     }, config || {});
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
@@ -1571,16 +1779,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
       this._initialDepotSeeded = true;
       // Al primer dato con servicio, a cualquier hora, el pico
       // queda en los que ya circulan (base pendiente): esos ya no
-      // estan en cocheras. El despertar animado queda armado para
-      // trenes nuevos que aparezcan con la tarjeta abierta; si se
-      // abre antes del servicio y este tarda, el modo nocturno
-      // sustituye este estado y el despertar de la manana sera
-      // animado entero.
+      // estan en cocheras. El despertar animado solo vale al
+      // principio del dia (isDepotWakeTime); si se abre antes del
+      // servicio y este tarda, el modo nocturno sustituye este
+      // estado y el despertar de la manana sera animado entero.
       this._depotWake = createDepotWakeState(true, true);
       this._depotWake.fleetSize = getLearnedMaxFleet();
       this._lastServiceCount = 0;
     }
     this._cerrilloTransferredAt = [];
+    if (this._gtfsMode === undefined) {
+      this._gtfsMode = false;
+      this._lastGtfsRefresh = 0;
+    }
     // Salida ya servida por terminal en la cuenta atras actual.
     if (!this._terminalDepartureServed) {
       this._terminalDepartureServed = { albolote: false, armilla: false };
@@ -1763,6 +1974,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
     }
     this._updateData();
     this._animate();
+    // Precargar el GTFS para tenerlo listo si la API deja de
+    // actualizar de dia; si ya hay datos caducados, al llegar el
+    // JSON se repinta en modo horario.
+    this._ensureGtfsLoaded();
   }
 
   // Con zoom >= 15 salen los minutos de ambos sentidos junto a cada
@@ -1791,6 +2006,135 @@ class MetroGranadaMapCard extends HTMLElementBase {
     });
   }
 
+
+  _ensureGtfsLoaded() {
+    if (gtfsData || this._gtfsLoading) return;
+    this._gtfsLoading = true;
+    loadGtfsData([this._config && this._config.gtfs_url,
+                  this._config && this._config.gtfs_fallback_url])
+      .then((data) => {
+        this._gtfsLoading = false;
+        if (data && this._hass && this._map) this._updateData();
+      });
+  }
+  // Salir del modo GTFS: fuera marcadores de horario y trenes a
+  // cero para que la reconstruccion en vivo (o cocheras) parta
+  // limpia, sin emparejar con trenes de horario.
+  _exitGtfsMode() {
+    if (!this._gtfsMode) return;
+    this._gtfsMode = false;
+    for (const dir of ["albolote", "armilla"]) {
+      for (const tr of this._trains[dir]) {
+        if (tr.marker && this._map) this._map.removeLayer(tr.marker);
+        tr.marker = null;
+      }
+    }
+    this._trains = { albolote: [], armilla: [] };
+    this._markers = {};
+  }
+  // Pintar los trenes segun horario GTFS en este instante. Se
+  // llama al entrar en modo GTFS y desde _animate unas veces por
+  // segundo; los marcadores se conservan por id de viaje. Si el
+  // horario dice que ya no hay servicio, manda a cocheras.
+  _refreshGtfs(now, result) {
+    if (!gtfsData || !this._map) return false;
+    const res = result || gtfsTrainsAt(gtfsData, now);
+    if (!gtfsInServiceWindow(res)) {
+      this._exitGtfsMode();
+      if (!this._depotMode) this._enterDepot();
+      return false;
+    }
+    if (this._depotMode) this._exitDepot();
+    this._gtfsMode = true;
+    this._noServiceSince = null;
+    this._lastGtfsRefresh = now;
+    const oldById = new Map();
+    for (const dir of ["albolote", "armilla"]) {
+      for (const tr of this._trains[dir]) {
+        if (tr.id) oldById.set(tr.id, tr);
+      }
+    }
+    const lists = { albolote: [], armilla: [] };
+    const alive = new Set();
+    for (const gt of res.trains) {
+      const tr = oldById.get(gt.id) || {
+        id: gt.id, marker: null, createdAt: now,
+      };
+      tr.gtfs = true;
+      tr.dir = gt.dir;
+      tr.s = gt.s; tr.u = gt.s; tr.shown = gt.s; tr.t = now;
+      tr.toCerrillo = !!gt.toCerrillo;
+      tr.dwelling = gt.dwelling;
+      delete tr.turnaround; delete tr.turnaroundPhase;
+      delete tr.ghostSince; delete tr._sentToDepot;
+      lists[gt.dir].push(tr);
+      const color = tr.toCerrillo ? COLOR_CERRILLO
+        : gt.dir === "armilla" ? COLOR_ARMILLA : COLOR_ALBOLOTE;
+      const tooltip = (tr.toCerrillo ? "→ Cerrillo Maracena"
+        : gt.dir === "armilla" ? "→ Armilla" : "→ Albolote") +
+        " · horario GTFS";
+      if (!tr.marker) {
+        tr.marker = this._L.marker(posAt(tr.shown, gt.dir), {
+          icon: this._trainIcon(color), zIndexOffset: 1000,
+        }).addTo(this._map);
+        tr._colorShown = color;
+      } else tr.marker.setLatLng(posAt(tr.shown, gt.dir));
+      this._paintTrain(tr, color, tooltip);
+      alive.add(tr.marker);
+    }
+    for (const dir of ["albolote", "armilla"]) {
+      for (const tr of this._trains[dir]) {
+        if (tr.marker && !alive.has(tr.marker)) {
+          this._map.removeLayer(tr.marker);
+          tr.marker = null;
+        }
+      }
+    }
+    this._trains = lists;
+    this._markers = {
+      albolote: new Set(lists.albolote.map((tr) => tr.marker)),
+      armilla: new Set(lists.armilla.map((tr) => tr.marker)),
+    };
+    // Cuenta de cocheras igual que en vivo: aparcados = maximo
+    // aprendido - circulando segun horario.
+    const n = res.trains.length;
+    this._lastCirculatingCount = n;
+    this._lastTerminalWaitingCount = 0;
+    this._lastServiceCount = n;
+    if (this._depotWake && this._depotWake.baselinePending && n > 0) {
+      const removed = applyDepotWakeBaseline(this._depotWake,
+        this._depot, n);
+      for (const tr of removed) {
+        if (tr.marker && this._map) this._map.removeLayer(tr.marker);
+        tr.marker = null;
+      }
+    }
+    updateDepotWake(this._depotWake, n, this._depot, now);
+    const ensured = ensureParkedDepotTrains(this._depot, n,
+      this._depotWake, now, 0);
+    for (const tr of ensured.removed || []) {
+      if (tr.marker && this._map) this._map.removeLayer(tr.marker);
+      tr.marker = null;
+    }
+    // Sin minutos en vivo que ensenar: etiquetas y popups a «—».
+    this._alboloteMinutes = STATIONS.map(() => null);
+    this._armillaMinutes = STATIONS.map(() => null);
+    if (this._stationMarkers) {
+      STATIONS.forEach(([, name], i) => {
+        this._stationMarkers[i].setPopupContent(
+          `<b>${name}</b><br>Sin datos en vivo · horario GTFS`);
+      });
+    }
+    this._updateStationMinuteLabels();
+    const info = this.shadowRoot.getElementById("info");
+    if (info) {
+      info.textContent =
+        `${n} trenes · sin datos en vivo · horario GTFS` +
+        (this._depot.length ? ` · ${this._depot.length} en cocheras` : "");
+    }
+    return true;
+  }
+
   _updateData() {
     if (!this._hass || !this._map) return;
     const now = Date.now();
@@ -1810,6 +2154,45 @@ class MetroGranadaMapCard extends HTMLElementBase {
     for (const dir of ["albolote", "armilla"]) {
       const st0 = this._hass.states[this._config["entity_" + dir]];
       minsNow[dir] = parseMinutes(st0 && st0.attributes);
+    }
+    // Respaldo GTFS: sin actualizaciones en vivo, de dia se pinta
+    // segun horario y de noche/fuera de servicio GTFS manda a
+    // cocheras. Al volver datos frescos se sale del modo GTFS y
+    // sigue la reconstruccion normal de abajo.
+    const fechas = {};
+    for (const dir of ["albolote", "armilla"]) {
+      const stF = this._hass.states[this._config["entity_" + dir]];
+      fechas[dir] = stF && (stF.attributes.Fecha || stF.state);
+    }
+    if (liveDataStale(minsNow, fechas, now)) {
+      if (gtfsData) {
+        const res = gtfsTrainsAt(gtfsData, now);
+        if (gtfsInServiceWindow(res)) {
+          // _animate ya refresca el horario unas veces por segundo;
+          // no recalcular en cada actualizacion de hass.
+          if (!this._gtfsMode || now - (this._lastGtfsRefresh || 0) >= 250) {
+            this._refreshGtfs(now, res);
+          }
+          return;
+        }
+        // GTFS dice que no hay servicio: cocheras, sin esperar la
+        // gracia de fin de servicio de los datos en vivo.
+        this._exitGtfsMode();
+        this._alboloteMinutes = STATIONS.map(() => null);
+        this._armillaMinutes = STATIONS.map(() => null);
+        if (!this._depotMode) this._enterDepot();
+        const infoNight = this.shadowRoot.getElementById("info");
+        if (infoNight) {
+          infoNight.textContent =
+            `Sin servicio · ${this._depot.length} trenes en cocheras`;
+        }
+        return;
+      }
+      // Aun sin GTFS cargado: pedirlo y seguir con el camino de
+      // siempre (fantasmas y gracia) hasta que llegue.
+      this._ensureGtfsLoaded();
+    } else if (this._gtfsMode) {
+      this._exitGtfsMode();
     }
     // Rearmar al subir la cuenta por encima del adelanto y
     // detectar la salida ya servida (metro por el primer tramo).
@@ -2453,11 +2836,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
     this._markers = {}; // marcadores transferidos: no borrarlos
   }
   _exitDepot() {
-    // Vuelve el servicio: no salen todos de golpe. Se arma el
-    // despertar y cada tren nuevo
-    // confirmado en servicio saca un aparcado (updateDepotWake).
+    // Vuelve el servicio: no salen todos de golpe. Solo al
+    // principio del dia se arma el despertar y cada tren nuevo
+    // confirmado en servicio saca un aparcado (updateDepotWake);
+    // si el servicio vuelve a otra hora (p. ej. tras un hueco de
+    // datos de dia), no hay salidas animadas de cocheras.
     this._depotMode = false;
-    this._depotWake = createDepotWakeState(true);
+    this._depotWake = createDepotWakeState(isDepotWakeTime(Date.now()));
     this._depotWake.fleetSize = getLearnedMaxFleet();
     this._lastServiceCount = 0;
   }
@@ -2506,6 +2891,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
       if (!this._depotMode && this._noServiceSince &&
           now - this._noServiceSince > nightGraceMs(new Date(now))) {
         this._enterDepot();
+      }
+      // Modo GTFS: posiciones desde el horario, refrescadas unas
+      // veces por segundo; cocheras sigue animandose igual. Si el
+      // horario acaba, _refreshGtfs manda a cocheras y sale del modo.
+      if (this._gtfsMode) {
+        if (now - (this._lastGtfsRefresh || 0) >= 250) {
+          this._refreshGtfs(now);
+        }
+        this._animateDepot(dtMin, now);
+        return;
       }
       this._animateDepot(dtMin, now);
       assignTerminalWaitingSlots(this._trains);
@@ -2805,12 +3200,17 @@ if (typeof module !== "undefined" && module.exports) {
     stationIndexAt, mergeClosePositions, effectiveDwell, minMeasuredDwell, nearDataGap, ghostEligible, GHOST_MAX_MS,
     DEPOT_LINE, DEPOT_SMOOTH, DEPOT_JUNCTION, DEPOT_YARD_LINES, DEPOT_YARD_TRACKS, depotJunctionU, depotPointAt, depotSlotPos, depotCenterPos, depotTrainPos, depotStep,
     SOUTH_EXTENSION_LINE, SOUTH_EXTENSION_SMOOTH, SOUTH_EXTENSION_STATIONS,
-    isNoService, nightGraceMs, CERRILLO_IDX, INITIAL_PARKED_DEPOT_TRAINS, INITIAL_PARKED_DEPOT_SLOTS,
+    isNoService, nightGraceMs, CERRILLO_IDX,
+    GTFS_LOCAL_URL, GTFS_RAW_URL, GTFS_STALE_MS, GTFS_DWELL_SEC,
+    GTFS_NEXT_SERVICE_MAX_SEC, validGtfsData, loadGtfsData,
+    liveDataStale, gtfsDateKey, gtfsServiceIds, gtfsTripPosition,
+    gtfsTrainsAt, gtfsInServiceWindow, INITIAL_PARKED_DEPOT_TRAINS, INITIAL_PARKED_DEPOT_SLOTS,
     initialParkedDepotTrains, ensureParkedDepotTrains, createDepotWakeState, updateDepotWake,
     DEPOT_SLOT_ALONG_M, DEPOT_FLEET_STORAGE_KEY, DEFAULT_LEARNED_MAX_FLEET,
     loadLearnedMaxFleet, getLearnedMaxFleet, learnMaxFleet, compactDepotSlots,
     applyDepotWakeBaseline,
     startNextDepotExit, DEPOT_WAKE_CONFIRM_MS, DEPOT_WAKE_EXIT_INTERVAL_MS,
+    isDepotWakeTime,
     COLOR_ARMILLA, COLOR_ALBOLOTE, COLOR_CERRILLO, cerrilloFlags,
     cerrilloTransferDue, nextDepotSlot, makeDepotTrain,
     oppositeDir, terminalS, terminalIdx, remainingToTerminal,
