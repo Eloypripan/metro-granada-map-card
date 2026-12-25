@@ -904,7 +904,7 @@ function parseMinutes(attrs) {
 // estacion de salida (aprendida por estacion/sentido si hay sensor, si
 // no ~18 s) y luego la marcha a velocidad constante hasta la siguiente.
 const DWELL_MIN = BASE_DWELL_SEC / 60;
-function displayS(u, direction, model) {
+function displayS(u, direction, model, skipFirstDwell) {
   model = model || modelFor(direction);
   const v = direction === "armilla" ? u : model.total - u; // min de marcha
   const vc = Math.max(0, Math.min(model.total, v));
@@ -916,8 +916,11 @@ function displayS(u, direction, model) {
   // medidos en un tramo de 85 s). Solo se dejan 5 s de marcha para
   // que el tren no salte de estacion a estacion sin moverse; si el
   // minimo medido cupiera en el tramo, se pinta entero.
-  const dwellSec = Math.min(model.travelDwellSec[k - 1],
-    Math.max(0, segMin * 60 - 5));
+  // skipFirstDwell: saliendo de una terminal, la parada ya se hizo
+  // esperando en ella; no se suma otra vez o el metro sale tarde.
+  const dwellSec = skipFirstDwell && k === 1 ? 0
+    : Math.min(model.travelDwellSec[k - 1],
+        Math.max(0, segMin * 60 - 5));
   const fracSec = (vc - model.travelCum[k - 1]) * 60;
   let shownV;
   if (fracSec <= dwellSec) shownV = model.travelCum[k - 1]; // en la estacion
@@ -1228,15 +1231,73 @@ function canClaimTurnaround(tr, targetS, dir, model) {
 // salida (llegada + giro minimo > salida); si le da tiempo, ese
 // mismo gira y no se crea otro. En Albolote la generacion del
 // esperando separado se hace cuando Juncaril sentido Armilla marca
-// 3 min (1 min antes de que empiece a andar, que es al poner 2).
+// el adelanto aprendido (hoy 3 min), que es cuando empieza a andar.
+// Adelanto de salida de una terminal, aprendido de los tiempos de
+// tramo: el metro parado debe empezar a andar cuando la siguiente
+// estacion (Juncaril sentido Armilla / Fernando sentido Albolote)
+// marque tantos minutos como tarda el primer tramo, redondeado
+// hacia arriba a minutos enteros de la fuente, para llegar a ella
+// cuando marque 0. Con el tramo Albolote-Juncaril aprendido
+// (~124 s en el modelo) el adelanto es 3: sale al poner Juncaril 3,
+// no al poner 2 ni despues. Si el aprendizaje alarga el tramo por
+// encima de 3 min, el adelanto sube solo a 4, y al reves.
+function terminalNextIdx(terminal) {
+  const idx = terminalIdx(terminal);
+  return terminal === "armilla" ? idx - 1 : idx + 1;
+}
+function terminalDepartureLeadMin(terminal, model) {
+  const outDir = oppositeDir(terminal);
+  model = model || modelFor(outDir);
+  const segIdx = terminal === "armilla" ? model.segSec.length - 1 : 0;
+  const segSec = model.segSec[segIdx];
+  if (!isFinite(segSec) || segSec <= 0) return 3;
+  return Math.max(1, Math.min(6, Math.ceil(segSec / 60)));
+}
+// ¿Toca que el esperando en la terminal empiece a andar ya? Solo
+// el primero de la cola (slot 0) y solo una vez por salida: tras
+// salir uno, el segundo queda desarmado hasta que la siguiente
+// estacion vuelva a marcar mas que el adelanto (la cuenta del
+// siguiente metro), o saldria detras del primero con la misma
+// cuenta atras.
+function terminalDepartureDue(tr, minsNow, model) {
+  if (!isTerminalWaitingTrain(tr)) return false;
+  if ((tr.terminalWaitingSlot || 0) !== 0) return false;
+  if (tr.terminalDepartureArmed === false) return false;
+  const terminal = tr.turnaroundFrom;
+  const outDir = oppositeDir(terminal);
+  const next = minsNow && minsNow[outDir] &&
+    minsNow[outDir][terminalNextIdx(terminal)];
+  if (next === null || next === undefined || !isFinite(next)) return false;
+  return next <= terminalDepartureLeadMin(terminal, model);
+}
+// Al empezar a andar desde la terminal, la parada ya se ha hecho
+// esperando en ella: displayS no debe sumarla otra vez en el primer
+// tramo (con su suelo medido, el metro salia mas de un minuto
+// tarde). Se marca skipTerminalDwell y lo pintado se mueve desde
+// la terminal al ritmo del tramo, sin salto ni carrera hasta la
+// siguiente estacion.
+function beginTerminalDeparture(tr, now, model) {
+  const outDir = oppositeDir(tr.turnaroundFrom);
+  model = model || modelFor(outDir);
+  const sign = outDir === "armilla" ? 1 : -1;
+  tr.turnaroundPhase = "departed";
+  tr.u = terminalS(tr.turnaroundFrom, model);
+  tr.shown = tr.u;
+  tr.skipTerminalDwell = true;
+  // Objetivo anclado para que el reloj no tire hacia atras: en
+  // _animate el objetivo es s + sign*(transcurrido - seguridad).
+  tr.s = tr.u + sign * SAFETY_DELAY_MIN;
+  tr.t = now;
+  delete tr.terminalArrivedAt;
+  return tr;
+}
 // Minutos hasta la salida de una terminal. La fuente a veces no
 // anuncia la salida en la propia terminal («-» en Armilla/Albolote
-// sentido salida) y solo se ve en la siguiente estacion: si pone
-// 4 min en Fernando de los Rios sentido Albolote y el tramo
-// Armilla-Fernando tarda ~2, el metro sale de Armilla dentro de
-// ~2 min, o sea que ya esta parado esperando en Armilla hasta que
-// Fernando ponga 2, que es cuando sale. Simetrico en Albolote con
-// Juncaril sentido Armilla. Devuelve null si no hay dato util.
+// sentido salida) y solo se ve en la siguiente estacion: la salida
+// es cuando esa estacion marque el adelanto aprendido, asi que si
+// Juncaril pone 4 y el adelanto es 3, sale dentro de ~1 min, y al
+// poner 3 sale ahora. Simetrico en Armilla con Fernando de los
+// Rios sentido Albolote. Devuelve null si no hay dato util.
 function terminalDepartureMin(minsNow, terminal) {
   if (!minsNow) return null;
   const idx = terminalIdx(terminal);
@@ -1244,12 +1305,10 @@ function terminalDepartureMin(minsNow, terminal) {
   const departure = minsNow[outDir] && minsNow[outDir][idx];
   if (departure !== null && departure !== undefined &&
       isFinite(departure)) return departure;
-  const nextIdx = terminal === "armilla" ? idx - 1 : idx + 1;
-  const next = minsNow[outDir] && minsNow[outDir][nextIdx];
+  const next = minsNow[outDir] &&
+    minsNow[outDir][terminalNextIdx(terminal)];
   if (next === null || next === undefined || !isFinite(next)) return null;
-  const model = modelFor(outDir);
-  const segmentMin = Math.abs(model.cum[idx] - model.cum[nextIdx]);
-  return Math.max(0, next - segmentMin);
+  return Math.max(0, next - terminalDepartureLeadMin(terminal));
 }
 // Minutos hasta la llegada a una terminal. Si la fuente no la
 // anuncia en la propia terminal («-» en Armilla sentido Armilla o
@@ -1289,15 +1348,10 @@ function terminalWaitingInfo(minsNow) {
       isFinite(departure);
     // Salida anunciada antes de que el que viene llegue: el que
     // sale ya estaba esperando en la terminal y el que viene sera
-    // otro metro mas en ella. Pasa en las dos terminales: en
-    // Armilla el parado espera hasta que Fernando de los Rios
-    // ponga 2 min sentido Albolote y en Albolote hasta que
-    // Juncaril ponga 2 min sentido Armilla, que es cuando sale.
-    // Con la salida deducida de la siguiente estacion, mientras
-    // Fernando/Juncaril pongan mas de ~2 la salida aun es futura
-    // y el metro sigue parado en la terminal; al poner 2 la
-    // salida es ahora y ya no se infiere esperando, lo reclama
-    // el tren reconstruido saliendo.
+    // otro metro mas en ella. Pasa en las dos terminales: el
+    // parado empieza a andar cuando la siguiente estacion marca
+    // el adelanto aprendido del primer tramo (hoy 3 min en ambas:
+    // Juncaril sentido Armilla / Fernando sentido Albolote).
     // En ambas terminales no basta con que la salida sea despues
     // de la llegada: al que viene le tiene que dar tiempo a llegar
     // Y girar. Solo se genera un metro esperando separado si
@@ -1306,27 +1360,29 @@ function terminalWaitingInfo(minsNow) {
     // al reves: salida despues de la llegada pero antes de
     // llegada+giro tambien es de un metro que ya esperaba.
     // En Albolote esa generacion se hace cuando Juncaril sentido
-    // Armilla marca 3 min (salida deducida ~1 min, 1 min antes de
-    // que empiece a andar al poner Juncaril 2), no antes: con
-    // Juncaril en 4 o mas aun no se genera el separado. Si la
-    // salida viene anunciada en la propia terminal, el momento
-    // equivalente es que falte ~1 min para salir.
+    // Armilla marca el adelanto aprendido (hoy 3), no antes: con
+    // Juncaril por encima aun no se genera el separado, y al
+    // marcar el adelanto se genera y empieza a andar en el mismo
+    // refresco. Si la salida viene anunciada en la propia
+    // terminal, el momento equivalente es que falte ~1 min.
     const turnaroundMin = turnaroundDwellMs(terminal) / 60000;
+    const leadMin = terminalDepartureLeadMin(terminal);
     const nextOut = minsNow[outDir] &&
-      minsNow[outDir][terminal === "armilla" ? idx - 1 : idx + 1];
+      minsNow[outDir][terminalNextIdx(terminal)];
     const terminalOut = minsNow[outDir] && minsNow[outDir][idx];
     const alboloteGenerationDue = terminal !== "albolote" ||
       (terminalOut !== null && terminalOut !== undefined &&
         isFinite(terminalOut)
         ? departure <= 1.25
         : nextOut !== null && nextOut !== undefined &&
-          isFinite(nextOut) && nextOut <= 3);
-    // Con Juncaril en 3 la salida aun es futura por definicion
-    // (empieza a andar al poner 2), aunque el tramo del modelo
-    // diera una salida deducida casi 0: no exigir departure > 0,25
-    // en ese caso o la generacion se perderia segun el modelo.
+          isFinite(nextOut) && nextOut <= leadMin);
+    // Al marcar la siguiente estacion el adelanto, la salida es
+    // ahora (departure deducida 0), pero el separado aun tiene
+    // que generarse en ese refresco para salir: no exigir
+    // departure > 0,25 en ese caso o se perderia la generacion.
     const departureFuture = departure > 0.25 ||
-      (terminal === "albolote" && nextOut === 3 &&
+      (nextOut !== null && nextOut !== undefined &&
+        isFinite(nextOut) && nextOut <= leadMin &&
         !(terminalOut !== null && terminalOut !== undefined &&
           isFinite(terminalOut)));
     const separateArriving = hasArrival && hasDeparture &&
@@ -1851,7 +1907,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
         }
         // Tren nuevo: nace ya con el retraso de seguridad y sin pasar
         // de la siguiente estacion si aun pone minutos >0.
-        const u0 = best && best.u !== undefined ? best.u : s - sign * SAFETY_DELAY_MIN;
+        let u0 = best && best.u !== undefined ? best.u : s - sign * SAFETY_DELAY_MIN;
+        // Nacido junto a su terminal de salida con la siguiente
+        // estacion ya en el adelanto aprendido (p. ej. abrir la
+        // tarjeta con Juncaril en 3): ya esta saliendo, no hay
+        // que sumarle otra vez la parada de terminal al pintar.
+        const originTerminal = oppositeDir(dir);
+        const nextOutMin = minutes[terminalNextIdx(originTerminal)];
+        const bornDeparting = !bestActiveTurn &&
+          Math.abs(s - terminalS(originTerminal, model)) <= 0.02 &&
+          nextOutMin !== null && nextOutMin !== undefined &&
+          isFinite(nextOutMin) &&
+          nextOutMin <= terminalDepartureLeadMin(originTerminal, model);
+        if (bornDeparting) u0 = terminalS(originTerminal, model);
         return {
           s, t: now,
           // La marca de terminador se conserva hasta Cerrillo aunque
@@ -1884,6 +1952,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
             ? best.terminalWaitingDepartureMin : undefined,
           terminalWaitingSlot: bestActiveTurn
             ? best.terminalWaitingSlot : undefined,
+          terminalDepartureArmed: bestActiveTurn
+            ? best.terminalDepartureArmed : undefined,
+          skipTerminalDwell: bornDeparting ||
+            !!(best && best.skipTerminalDwell) || undefined,
           _colorShown: best ? best._colorShown : undefined,
           _tooltipShown: best ? best._tooltipShown : undefined,
           // La retencion ante la siguiente estacion sobrevive al
@@ -2360,9 +2432,30 @@ class MetroGranadaMapCard extends HTMLElementBase {
             // hacia Armilla, este espera en la terminal.
             const segmentBlocked = tr.turnaroundFrom === "armilla" &&
               singleTrackOccupied(this._trains, "armilla", modelT);
-            if (!(tr.turnaroundPhase === "dwell" &&
-                  tr.turnaroundClaimed && turnaroundReady(tr, now) &&
-                  !segmentBlocked)) {
+            // Empieza a andar cuando la siguiente estacion marca
+            // el adelanto aprendido del primer tramo (Juncaril 3
+            // sentido Armilla / Fernando 3 sentido Albolote hoy),
+            // aunque el tren reconstruido aun no lo haya reclamado
+            // en un refresco: si no, el esperando generado al
+            // marcar 3 no salia hasta el siguiente dato, ya con
+            // Juncaril en 2 o menos. Esa salida manda sobre la
+            // parada de giro estimada, que no puede retenerlo mas
+            // alla de su hora. Al salir, el segundo esperando
+            // queda desarmado hasta que la cuenta de la siguiente
+            // estacion vuelva a superar el adelanto.
+            const minsNow = { albolote: this._alboloteMinutes,
+                              armilla: this._armillaMinutes };
+            const nextOutMin = minsNow[dir] &&
+              minsNow[dir][terminalNextIdx(tr.turnaroundFrom)];
+            if (nextOutMin !== null && nextOutMin !== undefined &&
+                isFinite(nextOutMin) &&
+                nextOutMin > terminalDepartureLeadMin(tr.turnaroundFrom, modelT)) {
+              delete tr.terminalDepartureArmed;
+            }
+            const departureDue = terminalDepartureDue(tr, minsNow, modelT);
+            if (!(tr.turnaroundPhase === "dwell" && !segmentBlocked &&
+                  ((tr.turnaroundClaimed && turnaroundReady(tr, now)) ||
+                   departureDue))) {
               if (!tr.marker) {
                 tr.marker = this._L.marker(posAt(tr.shown, dir), {
                   icon: this._trainIcon(holdColor),
@@ -2374,13 +2467,18 @@ class MetroGranadaMapCard extends HTMLElementBase {
               alive.add(tr.marker);
               continue;
             }
-            // Sale: reanclar el objetivo a la terminal para
-            // arrancar suave; el siguiente dato lo empareja ya
-            // como tren normal del sentido contrario.
-            tr.turnaroundPhase = "departed";
-            tr.s = termS;
-            tr.t = now;
-            delete tr.terminalArrivedAt;
+            // Sale: sin sumar otra vez la parada de terminal al
+            // pintar, para que se mueva desde ya; el siguiente
+            // dato lo empareja como tren normal del sentido
+            // contrario. El segundo esperando no sale con la
+            // misma cuenta atras.
+            beginTerminalDeparture(tr, now, modelT);
+            for (const other of this._trains[dir]) {
+              if (other !== tr && isTerminalWaitingTrain(other) &&
+                  other.turnaroundFrom === tr.turnaroundFrom) {
+                other.terminalDepartureArmed = false;
+              }
+            }
           }
           // Terminador de Cerrillo: al llegar hace su parada y luego
           // sigue por la principal hasta el desvio y por el ramal
@@ -2485,7 +2583,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
           } else if (remainingToTerminal(tr.u, dir) > 0.1) {
             delete tr.terminalArrivedAt;
           }
-          tr.shown = displayS(tr.u, dir);
+          if (tr.skipTerminalDwell &&
+              Math.abs(tr.u - terminalS(oppositeDir(dir))) >=
+                Math.abs(modelFor(dir).cum[terminalNextIdx(oppositeDir(dir))] -
+                  terminalS(oppositeDir(dir)))) {
+            delete tr.skipTerminalDwell; // ya paso la siguiente estacion
+          }
+          tr.shown = displayS(tr.u, dir, undefined, tr.skipTerminalDwell);
           const color = tr.toCerrillo ? COLOR_CERRILLO : dirColor;
           const tooltip = tr.toCerrillo ? "→ Cerrillo Maracena"
             : dir === "armilla" ? "→ Armilla" : "→ Albolote";
@@ -2538,6 +2642,8 @@ if (typeof module !== "undefined" && module.exports) {
     turnaroundDwellMs, makeTurnaroundTrain, turnaroundReady,
     canClaimTurnaround, loadTurnaroundLearned,
     terminalWaitingInfo, terminalDepartureMin, terminalArrivalMin,
+    terminalNextIdx, terminalDepartureLeadMin, terminalDepartureDue,
+    beginTerminalDeparture,
     isTerminalWaitingTrain, countTerminalWaiting,
     makeTerminalWaitingTrain, terminalWaitingCapacity,
     terminalWaitingAt, assignTerminalWaitingSlots,
