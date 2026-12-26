@@ -1750,18 +1750,17 @@ function canClaimTurnaround(tr, targetS, dir, model) {
 // cocheras. En ambas terminales solo se genera ese metro si al que
 // viene de camino no le da tiempo a llegar y girar para formar la
 // salida (llegada + giro minimo > salida); si le da tiempo, ese
-// mismo gira y no se crea otro. En Albolote la generacion del
-// esperando separado se hace cuando Juncaril sentido Armilla marca
-// el adelanto aprendido (hoy 3 min), que es cuando empieza a andar.
+// mismo gira y no se crea otro. La generacion del esperando
+// separado se anticipa en cuenta atras continua (ver
+// terminalWaitingInfo) y la salida se dispara en segundos
+// aprendidos, no en minutos enteros.
 // Adelanto de salida de una terminal, aprendido de los tiempos de
-// tramo: el metro parado debe empezar a andar cuando la siguiente
-// estacion (Juncaril sentido Armilla / Fernando sentido Albolote)
-// marque tantos minutos como tarda el primer tramo, redondeado
-// hacia arriba a minutos enteros de la fuente, para llegar a ella
-// cuando marque 0. Con el tramo Albolote-Juncaril aprendido
-// (~124 s en el modelo) el adelanto es 3: sale al poner Juncaril 3,
-// no al poner 2 ni despues. Si el aprendizaje alarga el tramo por
-// encima de 3 min, el adelanto sube solo a 4, y al reves.
+// tramo: el metro parado debe empezar a andar cuando falten los
+// segundos del primer tramo (~120 s Albolote-Juncaril) para pasar
+// por la siguiente estacion (Juncaril sentido Armilla / Fernando
+// sentido Albolote), interpolando la cuenta atras con la edad de
+// la Fecha entre refrescos. La version en minutos enteros queda
+// para rearme/servida y llamadas sin hora.
 function terminalNextIdx(terminal) {
   const idx = terminalIdx(terminal);
   return terminal === "armilla" ? idx - 1 : idx + 1;
@@ -1774,13 +1773,52 @@ function terminalDepartureLeadMin(terminal, model) {
   if (!isFinite(segSec) || segSec <= 0) return 3;
   return Math.max(1, Math.min(6, Math.ceil(segSec / 60)));
 }
+// Adelanto en segundos reales aprendidos del primer tramo (hoy
+// ~120 s Albolote-Juncaril): el esperando debe empezar a andar
+// cuando falten esos segundos para que el metro pase por la
+// siguiente estacion, no cuando un refresco marque un minuto
+// entero concreto. Con el adelanto solo en minutos enteros
+// (ceil(120/60)=3... o 2 segun el redondeo) la salida dependia de
+// que el refresco pillara el 3 o el 2: si la cuenta saltaba de
+// 3' a 1' entre refrescos, Eloy veia Juncaril en 1' y el metro
+// aun parado en Albolote, y luego salia tarde corriendo.
+function terminalDepartureLeadSec(terminal, model) {
+  const outDir = oppositeDir(terminal);
+  model = model || modelFor(outDir);
+  const segIdx = terminal === "armilla" ? model.segSec.length - 1 : 0;
+  const segSec = model.segSec[segIdx];
+  if (!isFinite(segSec) || segSec <= 0) return 180;
+  return Math.max(45, Math.min(360, segSec));
+}
+// Edad en segundos de los minutos de un sentido, desde la Fecha
+// de la fuente (timing.fechasMs[dir]) hasta timing.now. Sin Fecha
+// legible se guarda la hora de recepcion del refresco, asi que la
+// cuenta atras continua avanza igual entre refrescos.
+function minutesAgeSec(timing, dir) {
+  if (!timing || !isFinite(timing.now)) return 0;
+  const t0 = timing.fechasMs && timing.fechasMs[dir];
+  if (!isFinite(t0)) return 0;
+  return Math.max(0, (timing.now - t0) / 1000);
+}
+// Cuenta atras continua estimada hasta que el metro pase por la
+// siguiente estacion sentido salida: minutos enteros de la fuente
+// menos la edad de su Fecha. Juncaril 3' con Fecha de hace 55 s
+// son ~125 s reales, y un segundo despues ya toca salir aunque no
+// haya refresco nuevo que marque 2'. Null si no hay dato.
+function continuousNextStationRemainingSec(minsNow, terminal, timing) {
+  const outDir = oppositeDir(terminal);
+  const next = minsNow && minsNow[outDir] &&
+    minsNow[outDir][terminalNextIdx(terminal)];
+  if (next === null || next === undefined || !isFinite(next)) return null;
+  return next * 60 - minutesAgeSec(timing, outDir);
+}
 // ¿Toca que el esperando en la terminal empiece a andar ya? Solo
 // el primero de la cola (slot 0) y solo una vez por salida: tras
 // salir uno, el segundo queda desarmado hasta que la siguiente
 // estacion vuelva a marcar mas que el adelanto (la cuenta del
 // siguiente metro), o saldria detras del primero con la misma
 // cuenta atras.
-function terminalDepartureDue(tr, minsNow, model) {
+function terminalDepartureDue(tr, minsNow, model, timing) {
   if (!isTerminalWaitingTrain(tr)) return false;
   if ((tr.terminalWaitingSlot || 0) !== 0) return false;
   if (tr.terminalDepartureArmed === false) return false;
@@ -1789,6 +1827,17 @@ function terminalDepartureDue(tr, minsNow, model) {
   const next = minsNow && minsNow[outDir] &&
     minsNow[outDir][terminalNextIdx(terminal)];
   if (next === null || next === undefined || !isFinite(next)) return false;
+  // Con hora actual, manda la cuenta atras continua: salir cuando
+  // falten los segundos aprendidos del tramo (~120 s) para pasar
+  // por Juncaril/Fernando, interpolando con la edad de la Fecha
+  // entre refrescos. Sin hora (llamadas viejas/pruebas), el
+  // criterio de minutos enteros de siempre.
+  if (timing && isFinite(timing.now)) {
+    const remainingSec =
+      continuousNextStationRemainingSec(minsNow, terminal, timing);
+    return remainingSec !== null &&
+      remainingSec <= terminalDepartureLeadSec(terminal, model);
+  }
   return next <= terminalDepartureLeadMin(terminal, model);
 }
 // Al empezar a andar desde la terminal, la parada ya se ha hecho
@@ -1809,6 +1858,7 @@ function beginTerminalDeparture(tr, now, model) {
   // _animate el objetivo es s + sign*(transcurrido - seguridad).
   tr.s = tr.u + sign * SAFETY_DELAY_MIN;
   tr.t = now;
+  tr.terminalDepartedAt = now;
   delete tr.terminalArrivedAt;
   return tr;
 }
@@ -1819,16 +1869,29 @@ function beginTerminalDeparture(tr, now, model) {
 // Juncaril pone 4 y el adelanto es 3, sale dentro de ~1 min, y al
 // poner 3 sale ahora. Simetrico en Armilla con Fernando de los
 // Rios sentido Albolote. Devuelve null si no hay dato util.
-function terminalDepartureMin(minsNow, terminal) {
+function terminalDepartureMin(minsNow, terminal, timing) {
   if (!minsNow) return null;
   const idx = terminalIdx(terminal);
   const outDir = oppositeDir(terminal);
   const departure = minsNow[outDir] && minsNow[outDir][idx];
   if (departure !== null && departure !== undefined &&
-      isFinite(departure)) return departure;
+      isFinite(departure)) {
+    // Tambien continua: minutos anunciados menos edad de la Fecha.
+    if (timing && isFinite(timing.now)) {
+      return Math.max(0,
+        (departure * 60 - minutesAgeSec(timing, outDir)) / 60);
+    }
+    return departure;
+  }
   const next = minsNow[outDir] &&
     minsNow[outDir][terminalNextIdx(terminal)];
   if (next === null || next === undefined || !isFinite(next)) return null;
+  if (timing && isFinite(timing.now)) {
+    const remainingSec =
+      continuousNextStationRemainingSec(minsNow, terminal, timing);
+    return Math.max(0,
+      (remainingSec - terminalDepartureLeadSec(terminal)) / 60);
+  }
   return Math.max(0, next - terminalDepartureLeadMin(terminal));
 }
 // Minutos hasta la llegada a una terminal. Si la fuente no la
@@ -1838,18 +1901,20 @@ function terminalDepartureMin(minsNow, terminal) {
 // Fernando-Armilla tarda ~2, el que viene llega a Armilla dentro de
 // ~4 min; simetrico en Albolote con Juncaril sentido Albolote. Sin
 // dato en ninguna de las dos, null: no se sabe si viene alguien.
-function terminalArrivalMin(minsNow, terminal) {
+function terminalArrivalMin(minsNow, terminal, timing) {
   if (!minsNow) return null;
   const idx = terminalIdx(terminal);
+  const ageMin = timing && isFinite(timing.now)
+    ? minutesAgeSec(timing, terminal) / 60 : 0;
   const arrival = minsNow[terminal] && minsNow[terminal][idx];
   if (arrival !== null && arrival !== undefined &&
-      isFinite(arrival)) return arrival;
+      isFinite(arrival)) return Math.max(0, arrival - ageMin);
   const prevIdx = terminal === "armilla" ? idx - 1 : idx + 1;
   const prev = minsNow[terminal] && minsNow[terminal][prevIdx];
   if (prev === null || prev === undefined || !isFinite(prev)) return null;
   const model = modelFor(terminal);
   const segmentMin = Math.abs(model.cum[idx] - model.cum[prevIdx]);
-  return prev + segmentMin;
+  return Math.max(0, prev - ageMin) + segmentMin;
 }
 // Una salida por cuenta atras: en cuanto un metro sale de una
 // terminal (o ya va por el primer tramo con la siguiente estacion
@@ -1861,22 +1926,39 @@ function terminalArrivalMin(minsNow, terminal) {
 // refresco volvia a generar un esperando con la misma cuenta
 // (Juncaril 3, 2, 1...) que intentaba salir detras: trenes de
 // sobra en la terminal.
-function terminalCountdownServed(served, terminal, minsNow) {
+function terminalCountdownServed(served, terminal, minsNow, timing) {
   if (!served || !served[terminal] || !minsNow) return false;
   const outDir = oppositeDir(terminal);
   const next = minsNow[outDir] &&
     minsNow[outDir][terminalNextIdx(terminal)];
-  return next !== null && next !== undefined && isFinite(next) &&
-    next <= terminalDepartureLeadMin(terminal);
+  if (next === null || next === undefined || !isFinite(next)) return false;
+  // En continuo: la cuenta sigue servida mientras falten como
+  // mucho leadSec+75 s para la siguiente estacion. Con tramo de
+  // 120 s exactos el adelanto entero es 2 y la salida se dispara
+  // aun marcando Juncaril 3' (Fecha envejecida): mirar solo
+  // next <= 2 dejaba salir un segundo detras con la misma cuenta.
+  if (timing && isFinite(timing.now)) {
+    const remainingSec =
+      continuousNextStationRemainingSec(minsNow, terminal, timing);
+    return remainingSec !== null &&
+      remainingSec <= terminalDepartureLeadSec(terminal) + 75;
+  }
+  return next <= terminalDepartureLeadMin(terminal);
 }
-function updateTerminalDepartureServed(served, minsNow, trainsByDir) {
+function updateTerminalDepartureServed(served, minsNow, trainsByDir, timing) {
   served = served || {};
   for (const terminal of ["albolote", "armilla"]) {
     const outDir = oppositeDir(terminal);
     const next = minsNow && minsNow[outDir] &&
       minsNow[outDir][terminalNextIdx(terminal)];
     if (next === null || next === undefined || !isFinite(next)) continue;
-    if (next > terminalDepartureLeadMin(terminal)) {
+    const remainingSec = timing && isFinite(timing.now)
+      ? continuousNextStationRemainingSec(minsNow, terminal, timing)
+      : null;
+    const newCountdown = remainingSec !== null
+      ? remainingSec > terminalDepartureLeadSec(terminal) + 75
+      : next > terminalDepartureLeadMin(terminal);
+    if (newCountdown) {
       // Cuenta nueva: se rearma la salida de esta terminal.
       served[terminal] = false;
       continue;
@@ -1895,7 +1977,7 @@ function updateTerminalDepartureServed(served, minsNow, trainsByDir) {
   }
   return served;
 }
-function terminalWaitingInfo(minsNow, served, storage) {
+function terminalWaitingInfo(minsNow, served, storage, timing) {
   const out = [];
   if (!minsNow) return out;
   for (const terminal of ["albolote", "armilla"]) {
@@ -1905,8 +1987,8 @@ function terminalWaitingInfo(minsNow, served, storage) {
     // La llegada se deduce tambien de la estacion anterior
     // (Fernando sentido Armilla / Juncaril sentido Albolote) si en
     // la terminal pone «-».
-    const arrival = terminalArrivalMin(minsNow, terminal);
-    const departure = terminalDepartureMin(minsNow, terminal);
+    const arrival = terminalArrivalMin(minsNow, terminal, timing);
+    const departure = terminalDepartureMin(minsNow, terminal, timing);
     const hasArrival = arrival !== null && arrival !== undefined &&
       isFinite(arrival);
     const hasDeparture = departure !== null && departure !== undefined &&
@@ -1934,6 +2016,10 @@ function terminalWaitingInfo(minsNow, served, storage) {
     // equivalente es que falte ~1 min.
     const turnaroundMin = turnaroundDwellMs(terminal) / 60000;
     const leadMin = terminalDepartureLeadMin(terminal);
+    const leadSec = terminalDepartureLeadSec(terminal);
+    const remainingSec = timing && isFinite(timing.now)
+      ? continuousNextStationRemainingSec(minsNow, terminal, timing)
+      : null;
     const nextOut = minsNow[outDir] &&
       minsNow[outDir][terminalNextIdx(terminal)];
     const terminalOut = minsNow[outDir] && minsNow[outDir][idx];
@@ -1941,21 +2027,32 @@ function terminalWaitingInfo(minsNow, served, storage) {
     // reales sin esperando generado), el separado se genera un
     // minuto antes: con la siguiente estacion en adelanto+1.
     const earlyMin = terminalGenerationEarlyMin(terminal, storage);
+    // Generacion anticipada en cuenta atras continua: el separado
+    // se genera ~75 s antes del momento de salir (cuando falten
+    // leadSec+75 s para pasar por Juncaril/Fernando), para que ya
+    // este pintado esperando y salga a su hora en _animate aunque
+    // el siguiente refresco salte de 3' a 1'. Antes se generaba al
+    // marcar el minuto entero del adelanto y, si ese refresco no
+    // llegaba o el margen aprendido lo diferia al siguiente
+    // minuto, nacia ya tarde.
     const generationDue =
       (terminalOut !== null && terminalOut !== undefined &&
         isFinite(terminalOut)
         ? departure <= 1.25 + earlyMin
-        : nextOut !== null && nextOut !== undefined &&
-          isFinite(nextOut) && nextOut <= leadMin + earlyMin);
-    // Al marcar la siguiente estacion el adelanto, la salida es
-    // ahora (departure deducida 0), pero el separado aun tiene
-    // que generarse en ese refresco para salir: no exigir
-    // departure > 0,25 en ese caso o se perderia la generacion.
+        : remainingSec !== null
+          ? remainingSec <= leadSec + 75 + earlyMin * 60
+          : nextOut !== null && nextOut !== undefined &&
+            isFinite(nextOut) && nextOut <= leadMin + earlyMin);
+    // Al llegar el momento de salir la departure deducida es 0,
+    // pero el separado aun tiene que generarse para salir: no
+    // exigir departure > 0,25 en ese caso o se perderia.
     const departureFuture = departure > 0.25 ||
-      (nextOut !== null && nextOut !== undefined &&
-        isFinite(nextOut) && nextOut <= leadMin &&
-        !(terminalOut !== null && terminalOut !== undefined &&
-          isFinite(terminalOut)));
+      (!(terminalOut !== null && terminalOut !== undefined &&
+          isFinite(terminalOut)) &&
+        (remainingSec !== null
+          ? remainingSec <= leadSec + 75
+          : nextOut !== null && nextOut !== undefined &&
+            isFinite(nextOut) && nextOut <= leadMin));
     // Margen con el que al que viene no le da tiempo a llegar y
     // girar. Si en esta terminal ya se genero un esperando que
     // sobraba (aprendido: p. ej. Albolote, 2026-12-26, avanzo hasta
@@ -1969,8 +2066,14 @@ function terminalWaitingInfo(minsNow, served, storage) {
     const marginOk = marginMin !== null &&
       (marginMin > Math.max(0.01, learnedMargin) ||
        learnedMargin === 0 ||
-       (nextOut !== null && nextOut !== undefined && isFinite(nextOut) &&
-        nextOut <= leadMin - 1) ||
+       // Diferido por fallos aprendidos: se libera cerca del
+       // momento de salir en cuenta atras continua (leadSec+15 s),
+       // no al siguiente minuto entero, que podia llegar ya en 1'
+       // y generar el esperando tarde.
+       (remainingSec !== null
+         ? remainingSec <= leadSec + 15
+         : nextOut !== null && nextOut !== undefined &&
+           isFinite(nextOut) && nextOut <= leadMin - 1) ||
        (terminalOut !== null && terminalOut !== undefined &&
         isFinite(terminalOut)));
     const separateArriving = hasArrival && hasDeparture &&
@@ -1979,7 +2082,7 @@ function terminalWaitingInfo(minsNow, served, storage) {
       generationDue &&
       // Si ya salio un metro para esta cuenta atras, el separado
       // sobra: no generar otro esperando para la misma salida.
-      !terminalCountdownServed(served, terminal, minsNow);
+      !terminalCountdownServed(served, terminal, minsNow, timing);
     if ((hasArrival && arrival <= 0 &&
           (!hasDeparture || departure > 0.25)) ||
         (hasDeparture && departure > 0.25 && !hasArrival) ||
@@ -1988,6 +2091,7 @@ function terminalWaitingInfo(minsNow, served, storage) {
         arrivalMin: hasArrival ? arrival : null,
         departureMin: hasDeparture ? departure : null,
         turnaroundMin, marginMin, nextOutMin: nextOut, leadMin,
+        leadSec, remainingSec,
         // Necesario de verdad: separado con margen claro, o patron
         // asimetrico de terminal (llegada 0 sin salida / salida sin
         // llegada). Ese se genera siempre, haya fallos aprendidos.
@@ -2539,6 +2643,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
       : JSON.stringify([minsNow.albolote, minsNow.armilla]);
     this._isNewDataRefresh = refreshKey !== this._dataRefreshKey;
     this._dataRefreshKey = refreshKey;
+    // Fecha de la fuente por sentido en ms, para la cuenta atras
+    // continua de salida de terminal entre refrescos. Sin Fecha
+    // legible, la hora de recepcion del refresco nuevo (y se
+    // conserva en las llamadas repetidas de hass del mismo dato).
+    const fechasMs = {};
+    for (const dir of ["albolote", "armilla"]) {
+      const parsed = fechas[dir] ? Date.parse(fechas[dir]) : NaN;
+      fechasMs[dir] = isFinite(parsed) ? parsed
+        : this._isNewDataRefresh || !this._minutesFechaMs
+          ? now : this._minutesFechaMs[dir];
+    }
+    this._minutesFechaMs = fechasMs;
+    const timing = { fechasMs, now };
     if (liveDataStale(minsNow, fechas, now)) {
       if (gtfsData) {
         const res = gtfsTrainsAt(gtfsData, now);
@@ -2572,7 +2689,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
     // Rearmar al subir la cuenta por encima del adelanto y
     // detectar la salida ya servida (metro por el primer tramo).
     this._terminalDepartureServed = updateTerminalDepartureServed(
-      this._terminalDepartureServed, minsNow, this._trains);
+      this._terminalDepartureServed, minsNow, this._trains, timing);
     if (isNoService(minsNow.albolote, minsNow.armilla)) {
       if (!this._noServiceSince) this._noServiceSince = now;
     } else {
@@ -2752,11 +2869,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
         // que sumarle otra vez la parada de terminal al pintar.
         const originTerminal = oppositeDir(dir);
         const nextOutMin = minutes[terminalNextIdx(originTerminal)];
+        const bornRemainingSec = continuousNextStationRemainingSec(
+          minsNow, originTerminal, timing);
         const bornDeparting = !bestActiveTurn &&
           Math.abs(s - terminalS(originTerminal, model)) <= 0.02 &&
           nextOutMin !== null && nextOutMin !== undefined &&
           isFinite(nextOutMin) &&
-          nextOutMin <= terminalDepartureLeadMin(originTerminal, model);
+          (bornRemainingSec !== null
+            ? bornRemainingSec <=
+                terminalDepartureLeadSec(originTerminal, model) + 15
+            : nextOutMin <= terminalDepartureLeadMin(originTerminal, model));
         if (bornDeparting) u0 = terminalS(originTerminal, model);
         // Saliente de Armilla que nace ya dentro del tramo
         // Fernando-Armilla (abrir la tarjeta con Fernando sentido
@@ -2782,8 +2904,23 @@ class MetroGranadaMapCard extends HTMLElementBase {
         // nace retenido en la propia parada hasta que ponga 0.
         const bornHeld = cappedU0 !== u0 && !(best && best.heldIdx !== undefined)
           ? nextStationInfo(u0, dir, model) : null;
+        // Recien salido de la terminal y aun en el primer tramo:
+        // ritmo normal, sin correr para recuperar. Si se adopta
+        // el objetivo reconstruido (p. ej. Juncaril ya en 1', que
+        // implica el metro a mitad de tramo), _animate lo
+        // teletransporta hasta el limite de retraso y lo acelera
+        // a 1,9x: salia tarde y corria mucho. Se ancla el
+        // objetivo a su posicion pintada para que avance a 1x
+        // hasta la siguiente estacion.
+        const firstSegMin = Math.abs(
+          model.cum[terminalNextIdx(originTerminal)] -
+          terminalS(originTerminal, model));
+        const paceOnly = !!(best && best.skipTerminalDwell &&
+          Math.abs(cappedU0 - terminalS(originTerminal, model)) <
+            firstSegMin);
         return {
-          s, t: now,
+          s: paceOnly ? cappedU0 + sign * SAFETY_DELAY_MIN : s,
+          t: now,
           // La marca de terminador se conserva hasta Cerrillo aunque
           // un refresco deje de implicarla.
           toCerrillo: endsCerrillo || !!(best && best.toCerrillo &&
@@ -2810,6 +2947,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
           cerrilloDwellDone: best ? best.cerrilloDwellDone : undefined,
           createdAt: best ? (best.createdAt || now) : now,
           terminalArrivedAt: best ? best.terminalArrivedAt : undefined,
+          terminalDepartedAt: best ? best.terminalDepartedAt : undefined,
           // Ya salio de la terminal: pierde las marcas de giro y
           // sigue como tren normal (si no, desapareceria en el
           // siguiente refresco al no poder reclamar nada).
@@ -3112,7 +3250,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
             // la deducida de Fernando/Juncaril (al poner 2 en la
             // siguiente estacion la salida es ahora: 0).
             tr.terminalWaitingDepartureMin =
-              terminalDepartureMin(minsNow, tr.turnaroundFrom);
+              terminalDepartureMin(minsNow, tr.turnaroundFrom, timing);
           }
         }
       }
@@ -3122,17 +3260,17 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // Tras emparejar: si el saliente ya nacio/va por el primer
       // tramo con esta cuenta, queda servida y no se genera otro.
       this._terminalDepartureServed = updateTerminalDepartureServed(
-        this._terminalDepartureServed, minsNow, this._trains);
+        this._terminalDepartureServed, minsNow, this._trains, timing);
       for (const terminal of ["albolote", "armilla"]) {
         if (!terminalCountdownServed(
-            this._terminalDepartureServed, terminal, minsNow)) continue;
+            this._terminalDepartureServed, terminal, minsNow, timing)) continue;
         for (const tr of terminalWaitingAt(this._trains, terminal)) {
           tr.terminalDepartureArmed = false;
         }
       }
       let discoveredWaiting = 0;
       for (const info of terminalWaitingInfo(
-          minsNow, this._terminalDepartureServed)) {
+          minsNow, this._terminalDepartureServed, undefined, timing)) {
         const outList = this._trains[info.outDir];
         const inList = this._trains[info.arrivalDir];
         const existingIdx = outList.findIndex((tr) => tr.turnaround &&
@@ -3184,9 +3322,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // confirma con minutos, fallo si sobra/duplica.
           const bornEvent = tagGeneration(outList[bornIdx], "terminal",
             info.outDir, terminalIdx(info.terminal), now);
-          if (info.separateArriving && info.nextOutMin !== null &&
-              info.nextOutMin !== undefined &&
-              info.nextOutMin <= info.leadMin - 1) {
+          if (info.separateArriving &&
+              (info.remainingSec !== null &&
+               info.remainingSec !== undefined
+                ? info.remainingSec < info.leadSec - 30
+                : info.nextOutMin !== null &&
+                  info.nextOutMin !== undefined &&
+                  info.nextOutMin <= info.leadMin - 1)) {
             // Generado ya con la cuenta pasada: habia que generarlo
             // antes; si se confirma, cuenta falta.
             bornEvent.miss = { kind: "terminal", dir: info.outDir,
@@ -3199,9 +3341,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
         if (!incoming || info.separateArriving) {
           const waitingEvent = tagGeneration(generatedWaiting,
             "terminal", info.outDir, terminalIdx(info.terminal), now);
-          if (info.separateArriving && info.nextOutMin !== null &&
-              info.nextOutMin !== undefined &&
-              info.nextOutMin <= info.leadMin - 1) {
+          if (info.separateArriving &&
+              (info.remainingSec !== null &&
+               info.remainingSec !== undefined
+                ? info.remainingSec < info.leadSec - 30
+                : info.nextOutMin !== null &&
+                  info.nextOutMin !== undefined &&
+                  info.nextOutMin <= info.leadMin - 1)) {
             waitingEvent.miss = { kind: "terminal", dir: info.outDir,
               stationIdx: terminalIdx(info.terminal) };
           }
@@ -3494,6 +3640,40 @@ class MetroGranadaMapCard extends HTMLElementBase {
       }
       this._animateDepot(dtMin, now);
       assignTerminalWaitingSlots(this._trains);
+      // Generacion del esperando separado sin esperar refresco:
+      // si la cuenta atras continua entra en la ventana de salida
+      // (leadSec+75 s) y aun no hay esperando en esa terminal ni
+      // la cuenta esta servida, se reevalua con los minutos que
+      // hay y la Fecha envejeciendo (maximo cada 5 s por
+      // terminal). Sin esto, si hass no llama a _updateData entre
+      // el 3' y el 1', el separado nacia ya tarde.
+      if (!this._depotMode && this._hass &&
+          this._alboloteMinutes && this._armillaMinutes) {
+        const minsStored = { albolote: this._alboloteMinutes,
+                             armilla: this._armillaMinutes };
+        const timingNow = { fechasMs: this._minutesFechaMs, now };
+        for (const terminal of ["albolote", "armilla"]) {
+          const remainingSec = continuousNextStationRemainingSec(
+            minsStored, terminal, timingNow);
+          if (remainingSec === null ||
+              remainingSec > terminalDepartureLeadSec(terminal) + 75 ||
+              remainingSec < terminalDepartureLeadSec(terminal) - 60) {
+            continue;
+          }
+          if (terminalWaitingAt(this._trains, terminal).length ||
+              terminalCountdownServed(
+                this._terminalDepartureServed, terminal, minsStored, timingNow)) {
+            continue;
+          }
+          this._terminalGenCheckAt = this._terminalGenCheckAt || {};
+          if (now - (this._terminalGenCheckAt[terminal] || 0) < 5000) {
+            continue;
+          }
+          this._terminalGenCheckAt[terminal] = now;
+          this._updateData();
+          break;
+        }
+      }
       for (const dir of ["albolote", "armilla"]) {
         const sign = dir === "armilla" ? 1 : -1;
         const dirColor = dir === "armilla" ? COLOR_ARMILLA : COLOR_ALBOLOTE;
@@ -3557,13 +3737,14 @@ class MetroGranadaMapCard extends HTMLElementBase {
               !(o.turnaround && o.turnaroundPhase !== "departed") &&
               Math.abs((o.u !== undefined ? o.u : o.shown) - termS) <=
                 firstSegMin + 0.35);
-            // Empieza a andar cuando la siguiente estacion marca
-            // el adelanto aprendido del primer tramo (Juncaril 3
-            // sentido Armilla / Fernando 3 sentido Albolote hoy),
-            // aunque el tren reconstruido aun no lo haya reclamado
-            // en un refresco: si no, el esperando generado al
-            // marcar 3 no salia hasta el siguiente dato, ya con
-            // Juncaril en 2 o menos. Esa salida manda sobre la
+            // Empieza a andar cuando faltan los segundos
+            // aprendidos del primer tramo (~120 s) para pasar por
+            // la siguiente estacion, en cuenta atras continua con
+            // la edad de la Fecha, aunque el tren reconstruido aun
+            // no lo haya reclamado en un refresco: con minutos
+            // enteros, si la cuenta saltaba de 3' a 1' entre
+            // refrescos, seguia parado en Albolote con Juncaril en
+            // 1' y luego salia tarde corriendo. Esa salida manda sobre la
             // parada de giro estimada, que no puede retenerlo mas
             // alla de su hora. Al salir, el segundo esperando
             // queda desarmado hasta que la cuenta de la siguiente
@@ -3572,20 +3753,36 @@ class MetroGranadaMapCard extends HTMLElementBase {
                               armilla: this._armillaMinutes };
             const nextOutMin = minsNow[dir] &&
               minsNow[dir][terminalNextIdx(tr.turnaroundFrom)];
+            // Rearme solo con cuenta nueva de verdad en continuo
+            // (faltan mas de leadSec+75 s): con tramo de 120 s la
+            // salida se dispara marcando aun 3' y rearmar por
+            // next > adelanto entero (2) desarmaba la servida y
+            // dejaba salir al segundo detras con la misma cuenta.
+            const remainingOutSec = continuousNextStationRemainingSec(
+              minsNow, tr.turnaroundFrom,
+              { fechasMs: this._minutesFechaMs, now });
             if (nextOutMin !== null && nextOutMin !== undefined &&
                 isFinite(nextOutMin) &&
-                nextOutMin > terminalDepartureLeadMin(tr.turnaroundFrom, modelT)) {
+                remainingOutSec !== null &&
+                remainingOutSec >
+                  terminalDepartureLeadSec(tr.turnaroundFrom, modelT) + 75) {
               delete tr.terminalDepartureArmed;
               if (this._terminalDepartureServed) {
                 this._terminalDepartureServed[tr.turnaroundFrom] = false;
               }
             }
-            const departureDue = terminalDepartureDue(tr, minsNow, modelT);
+            // Cuenta atras continua con la Fecha envejeciendo en
+            // cada frame: sale cuando falten los segundos
+            // aprendidos del tramo (~120 s) para Juncaril/Fernando,
+            // sin esperar a que un refresco marque 2' o 1'.
+            const departureDue = terminalDepartureDue(tr, minsNow, modelT,
+              { fechasMs: this._minutesFechaMs, now });
             // Cuenta atras ya servida por el metro que salio: este
             // no intenta salir detras, ni siquiera reclamado por
             // el objetivo reconstruido de esa misma salida.
             const countdownServed = terminalCountdownServed(
-              this._terminalDepartureServed, tr.turnaroundFrom, minsNow);
+              this._terminalDepartureServed, tr.turnaroundFrom, minsNow,
+              { fechasMs: this._minutesFechaMs, now });
             // El que acaba de llegar se queda un minimo visible
             // parado en la estacion girando antes de salir: sin
             // esto, al pasar a dwell con Fernando ya en 3 o menos
@@ -3672,9 +3869,17 @@ class MetroGranadaMapCard extends HTMLElementBase {
           const preClampU = tr.u;
           let err = sign * (target - tr.u); // >0: va retrasado
           const MAX_LAG = 0.75; // min: limite de retraso/adelanto
-          if (err > MAX_LAG) { tr.u = target - sign * MAX_LAG; err = MAX_LAG; }
+          // Recien salido de terminal (primer tramo, skipTerminalDwell):
+          // ritmo normal del tramo, sin teletransportarse ni correr
+          // a 1,9x para recuperar si la salida fue tarde o el
+          // objetivo reconstruido va por delante.
+          const paceOnly = !!tr.skipTerminalDwell;
+          if (err > MAX_LAG && !paceOnly) {
+            tr.u = target - sign * MAX_LAG; err = MAX_LAG;
+          }
           if (err < -MAX_LAG) { tr.u = target + sign * MAX_LAG; err = -MAX_LAG; }
-          const rate = 1 + Math.max(-0.55, Math.min(0.9, err * 0.6));
+          let rate = 1 + Math.max(-0.55, Math.min(0.9, err * 0.6));
+          if (paceOnly) rate = Math.min(rate, 1);
           const prevU = tr.u;
           tr.u = Math.max(0, Math.min(modelFor(dir).total, tr.u + sign * dtMin * rate));
           // Tope: si llega a la siguiente estacion antes de que ponga
@@ -3844,7 +4049,9 @@ if (typeof module !== "undefined" && module.exports) {
     turnaroundDwellMs, makeTurnaroundTrain, turnaroundReady,
     canClaimTurnaround, loadTurnaroundLearned,
     terminalWaitingInfo, terminalDepartureMin, terminalArrivalMin,
-    terminalNextIdx, terminalDepartureLeadMin, terminalDepartureDue,
+    terminalNextIdx, terminalDepartureLeadMin, terminalDepartureLeadSec,
+    minutesAgeSec, continuousNextStationRemainingSec,
+    terminalDepartureDue,
     terminalCountdownServed, updateTerminalDepartureServed,
     beginTerminalDeparture,
     isTerminalWaitingTrain, countTerminalWaiting,
