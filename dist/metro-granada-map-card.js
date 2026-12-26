@@ -754,6 +754,239 @@ function trainCountsForFleet(tr) {
   if (isTerminalWaitingTrain(tr)) return true;
   return (tr._seenRefreshes || 0) >= COUNT_CONFIRM_REFRESHES;
 }
+// ---- Aprendizaje de generaciones -----------------------------------
+// A veces la tarjeta genera un metro que sobra: visto el 2026-12-26
+// uno generado en Albolote que avanzo hasta Vicuna sin que los
+// minutos reales lo confirmaran (la salida ya la servia otro). Cada
+// generacion (tren nacido sin confirmacion, fantasma, esperando en
+// terminal inferido) se registra por contexto estacion+sentido+tipo
+// en localStorage: acierto si luego los minutos reales lo confirman
+// (objetivo emparejado cerca de donde va pintado, salida reclamada),
+// fallo si desaparece sin confirmarse, duplica a otro o avanza
+// varios tramos sin confirmacion. Y en el otro sentido, falta si un
+// tren real aparece sin haberlo generado antes (salida de terminal
+// sin esperando, retenido que luego se confirma, reaparicion tras
+// hueco sin fantasma): las faltas bajan la confirmacion exigida y
+// adelantan la generacion en terminal. Con fallos en un contexto se exige
+// mas confirmacion antes de generar ahi (el nacido se retiene sin
+// pintar hasta verse en otro refresco; el esperando de terminal con
+// margen justo se difiere), pero el esperando necesario de verdad
+// (al que viene no le da tiempo a llegar y girar, con margen claro)
+// se genera siempre. Y un generado sin confirmar no pasa de la
+// siguiente estacion: si llega ahi sin objetivo que lo confirme, se
+// retira y cuenta como fallo, en vez de seguir avanzando de mas.
+const GENERATION_LEARNING_STORAGE_KEY =
+  "metro-granada-generation-learning-v1";
+let generationLearning = null;
+let generationSeq = 0;
+function loadGenerationLearning(storage) {
+  if (!storage && generationLearning) return generationLearning;
+  const store = depotFleetStorage(storage);
+  let value = null;
+  try {
+    value = store
+      ? JSON.parse(store.getItem(GENERATION_LEARNING_STORAGE_KEY)) : null;
+  } catch (e) { value = null; }
+  const all = value && typeof value === "object" ? value : {};
+  if (!storage) generationLearning = all;
+  return all;
+}
+function generationStationIdx(s, model) {
+  const idx = Math.round(stationIndexAt(s, model));
+  return Math.max(0, Math.min(STATIONS.length - 1, idx));
+}
+function generationContextKey(kind, dir, stationIdx) {
+  const station = STATIONS[stationIdx] && STATIONS[stationIdx][0];
+  return `${kind}:${dir}:${station || stationIdx}`;
+}
+function generationStats(kind, dir, stationIdx, storage) {
+  const entry = loadGenerationLearning(storage)[
+    generationContextKey(kind, dir, stationIdx)];
+  return {
+    ok: entry && isFinite(entry.ok) ? entry.ok : 0,
+    fail: entry && isFinite(entry.fail) ? entry.fail : 0,
+    miss: entry && isFinite(entry.miss) ? entry.miss : 0,
+  };
+}
+function recordGenerationOutcome(kind, dir, stationIdx, ok, storage) {
+  const all = loadGenerationLearning(storage);
+  const key = generationContextKey(kind, dir, stationIdx);
+  const entry = all[key] && typeof all[key] === "object"
+    ? all[key] : { ok: 0, fail: 0 };
+  // Olvido suave: con mucha historia se parte por la mitad para que
+  // lo aprendido se adapte si la fuente mejora o empeora.
+  if ((entry.ok || 0) + (entry.fail || 0) + (entry.miss || 0) >= 40) {
+    entry.ok = Math.floor((entry.ok || 0) / 2);
+    entry.fail = Math.floor((entry.fail || 0) / 2);
+    entry.miss = Math.floor((entry.miss || 0) / 2);
+  }
+  if (ok === "miss") entry.miss = (entry.miss || 0) + 1;
+  else if (ok) entry.ok = (entry.ok || 0) + 1;
+  else entry.fail = (entry.fail || 0) + 1;
+  entry.last = Date.now();
+  all[key] = entry;
+  if (!storage) generationLearning = all;
+  const store = depotFleetStorage(storage);
+  try {
+    if (store) {
+      store.setItem(GENERATION_LEARNING_STORAGE_KEY, JSON.stringify(all));
+    }
+  } catch (e) { /* sin persistencia: vale para esta sesion */ }
+  return entry;
+}
+// Falta de generacion: un tren real aparecio sin haberlo generado
+// antes (salida de terminal sin esperando, retenido que luego se
+// confirma, reaparicion tras hueco sin fantasma). Aprende en el
+// sentido contrario al fallo: generar antes en ese contexto.
+function recordGenerationMiss(kind, dir, stationIdx, storage) {
+  return recordGenerationOutcome(kind, dir, stationIdx, "miss", storage);
+}
+// Refrescos de datos que un contexto exige antes de generar/pintar:
+// 1 = como siempre; 2-3 = el contexto ha fallado y hay que verlo
+// confirmado en mas refrescos. Probabilidad de fallo a posteriori
+// con prior neutro: un solo fallo sin aciertos ya exige 2, tres
+// fallos sin aciertos exigen 3, y los aciertos lo vuelven a bajar.
+function generationConfirmRefreshes(kind, dir, stationIdx, storage) {
+  const { ok, fail, miss } = generationStats(kind, dir, stationIdx, storage);
+  if (!fail) return 1;
+  // Las faltas pesan en contra de exigir mas: si faltar a generar
+  // es lo que mas pasa en el contexto, se genera a la primera.
+  if (miss > fail) return 1;
+  const failRate = (fail + 1) / (ok + fail + miss + 2);
+  if (fail >= 3 && failRate >= 0.75) return 3;
+  if (failRate >= 0.5) return 2;
+  return 1;
+}
+// Minutos que se adelanta la generacion del esperando de terminal
+// (generarlo con la siguiente estacion marcando adelanto+1 en vez
+// de adelanto) cuando en esa terminal faltar a generar pesa mas
+// que generar de mas.
+function terminalGenerationEarlyMin(terminal, storage) {
+  const { fail, miss } = generationStats("terminal",
+    oppositeDir(terminal), terminalIdx(terminal), storage);
+  return miss >= 2 && miss > fail ? 1 : 0;
+}
+// Margen (min) llegada+giro-salida que se exige a un esperando
+// separado de terminal segun lo aprendido en esa terminal: sin
+// fallos basta que no le de tiempo (>0); con fallos, el margen
+// tiene que ser claro o la generacion se difiere a una cuenta
+// atras mas avanzada. El necesario con margen claro nunca se bloquea.
+function terminalGenerationMarginMin(terminal, storage) {
+  const required = generationConfirmRefreshes(
+    "terminal", oppositeDir(terminal), terminalIdx(terminal), storage);
+  return required >= 3 ? 1.0 : required >= 2 ? 0.5 : 0;
+}
+function makeGenerationEvent(kind, dir, stationIdx, now) {
+  return { id: ++generationSeq, kind, dir, stationIdx,
+    createdAt: now || Date.now(), resolved: false, refreshes: 1 };
+}
+function tagGeneration(tr, kind, dir, stationIdx, now) {
+  if (!tr) return null;
+  tr._genEvents = tr._genEvents || [];
+  const existing = tr._genEvents.find((e) => !e.resolved &&
+    e.kind === kind && e.dir === dir && e.stationIdx === stationIdx);
+  if (existing) return existing;
+  const event = makeGenerationEvent(kind, dir, stationIdx, now);
+  tr._genEvents.push(event);
+  return event;
+}
+// Resuelve generaciones pendientes de un tren. ok=true/false registra
+// acierto/fallo; ok=null las descarta sin registrar (p. ej. cambio a
+// modo GTFS o fin de servicio: no es culpa de la generacion).
+function resolveGenerationEvents(tr, kinds, ok, storage) {
+  if (!tr || !tr._genEvents) return 0;
+  let resolved = 0;
+  for (const event of tr._genEvents) {
+    if (event.resolved) continue;
+    if (kinds && !kinds.includes(event.kind)) continue;
+    event.resolved = true;
+    resolved++;
+    if (ok !== null && ok !== undefined) {
+      recordGenerationOutcome(event.kind, event.dir,
+        event.stationIdx, ok, storage);
+      // Confirmado real pero aparecio sin haberlo generado antes:
+      // falta en el contexto donde habia que generarlo.
+      if (ok && event.miss) {
+        recordGenerationMiss(event.miss.kind, event.miss.dir,
+          event.miss.stationIdx, storage);
+      }
+    }
+  }
+  return resolved;
+}
+function pendingGenerationEvents(tr) {
+  return (tr && tr._genEvents || []).filter((e) => !e.resolved);
+}
+// ¿Los minutos reales confirman a este generado? El objetivo
+// emparejado tiene que estar cerca de donde va pintado: si el
+// objetivo queda muy por detras, es el del tren siguiente y este
+// generado va de mas por delante robandoselo.
+function generationTargetConfirms(tr, dir, targetS) {
+  if (targetS === null || targetS === undefined || !isFinite(targetS)) {
+    return false;
+  }
+  const sign = dir === "armilla" ? 1 : -1;
+  const u = tr.u !== undefined ? tr.u : tr.shown;
+  const ahead = sign * (targetS - u);
+  return ahead >= -1.25 && ahead <= 1.75;
+}
+// Un generado sin confirmar no avanza varios tramos: pasado el
+// tramo siguiente a su estacion de generacion (p. ej. generado en
+// Albolote y ya pasado Juncaril camino de Vicuna) sin objetivo que
+// lo confirme, sobra y se retira. Con objetivo cercano se confirma.
+function generationAdvanceVerdict(tr, dir, model, targetS) {
+  const pending = pendingGenerationEvents(tr);
+  if (!pending.length) return "confirmed";
+  if (generationTargetConfirms(tr, dir, targetS)) return "confirm";
+  const sign = dir === "armilla" ? 1 : -1;
+  const u = tr.u !== undefined ? tr.u : tr.shown;
+  for (const event of pending) {
+    const originS = model.cum[event.stationIdx];
+    const nextIdx = dir === "armilla"
+      ? Math.min(STATIONS.length - 1, event.stationIdx + 1)
+      : Math.max(0, event.stationIdx - 1);
+    const segmentMin = Math.abs(model.cum[nextIdx] - originS);
+    const traveled = sign * (u - originS);
+    // Sin objetivo confirmante y ya pasado el siguiente tramo, o
+    // con varios refrescos sin confirmar alejandose: de mas.
+    if (traveled > segmentMin + 0.35 &&
+        (targetS !== null && targetS !== undefined ||
+         traveled > segmentMin + 1.5 ||
+         (event.refreshes || 1) >= 3)) {
+      return "kill";
+    }
+  }
+  return "unconfirmed";
+}
+// Puerta de confirmacion de un nacido: en contexto fiable pinta a
+// la primera; en contexto con fallos se retiene (pendingList) sin
+// pintar hasta verse en los refrescos exigidos, reconocido por
+// posicion esperada aunque ya implique la siguiente estacion.
+function generationGateStep(pendingList, dir, s, stationIdx, now,
+    isNewDataRefresh, storage) {
+  const sign = dir === "armilla" ? 1 : -1;
+  const candidate = pendingList.find((p) =>
+    Math.abs(p.s + sign * (now - p.lastSeen) / 60000 - s) <= 1.5);
+  const required = generationConfirmRefreshes("born", dir,
+    candidate ? candidate.stationIdx : stationIdx, storage);
+  if (required <= 1 && !candidate) {
+    return { action: "paint", seen: 1, required, candidate: null };
+  }
+  const seen = candidate
+    ? candidate.seen + (isNewDataRefresh ? 1 : 0) : 1;
+  if (candidate && seen >= required) {
+    pendingList.splice(pendingList.indexOf(candidate), 1);
+    return { action: "confirm", seen, required, candidate };
+  }
+  if (candidate) {
+    candidate.s = s; candidate.seen = seen; candidate.lastSeen = now;
+  } else {
+    pendingList.push({ s, seen, lastSeen: now, stationIdx,
+      events: null });
+  }
+  return { action: "hold", seen, required,
+    candidate: candidate || pendingList[pendingList.length - 1] };
+}
 function isNoService(minAlbolote, minArmilla) {
   const none = (m) => !m || m.every((v) => v === null || v === undefined);
   return none(minAlbolote) && none(minArmilla);
@@ -1662,7 +1895,7 @@ function updateTerminalDepartureServed(served, minsNow, trainsByDir) {
   }
   return served;
 }
-function terminalWaitingInfo(minsNow, served) {
+function terminalWaitingInfo(minsNow, served, storage) {
   const out = [];
   if (!minsNow) return out;
   for (const terminal of ["albolote", "armilla"]) {
@@ -1704,12 +1937,16 @@ function terminalWaitingInfo(minsNow, served) {
     const nextOut = minsNow[outDir] &&
       minsNow[outDir][terminalNextIdx(terminal)];
     const terminalOut = minsNow[outDir] && minsNow[outDir][idx];
+    // Si en esta terminal se ha aprendido que falta generar (salidas
+    // reales sin esperando generado), el separado se genera un
+    // minuto antes: con la siguiente estacion en adelanto+1.
+    const earlyMin = terminalGenerationEarlyMin(terminal, storage);
     const generationDue =
       (terminalOut !== null && terminalOut !== undefined &&
         isFinite(terminalOut)
-        ? departure <= 1.25
+        ? departure <= 1.25 + earlyMin
         : nextOut !== null && nextOut !== undefined &&
-          isFinite(nextOut) && nextOut <= leadMin);
+          isFinite(nextOut) && nextOut <= leadMin + earlyMin);
     // Al marcar la siguiente estacion el adelanto, la salida es
     // ahora (departure deducida 0), pero el separado aun tiene
     // que generarse en ese refresco para salir: no exigir
@@ -1719,9 +1956,26 @@ function terminalWaitingInfo(minsNow, served) {
         isFinite(nextOut) && nextOut <= leadMin &&
         !(terminalOut !== null && terminalOut !== undefined &&
           isFinite(terminalOut)));
+    // Margen con el que al que viene no le da tiempo a llegar y
+    // girar. Si en esta terminal ya se genero un esperando que
+    // sobraba (aprendido: p. ej. Albolote, 2026-12-26, avanzo hasta
+    // Vicuna sin confirmarse), un margen justo no basta al marcar
+    // el adelanto: se difiere a que la cuenta atras avance un
+    // minuto mas (evidencia mas fuerte) o el margen sea claro. El
+    // necesario con margen claro se genera siempre, sin esperar.
+    const marginMin = hasArrival && hasDeparture
+      ? arrival + turnaroundMin - departure : null;
+    const learnedMargin = terminalGenerationMarginMin(terminal, storage);
+    const marginOk = marginMin !== null &&
+      (marginMin > Math.max(0.01, learnedMargin) ||
+       learnedMargin === 0 ||
+       (nextOut !== null && nextOut !== undefined && isFinite(nextOut) &&
+        nextOut <= leadMin - 1) ||
+       (terminalOut !== null && terminalOut !== undefined &&
+        isFinite(terminalOut)));
     const separateArriving = hasArrival && hasDeparture &&
       departureFuture && arrival > 0 &&
-      arrival + turnaroundMin > departure + 0.01 &&
+      marginMin > 0.01 && marginOk &&
       generationDue &&
       // Si ya salio un metro para esta cuenta atras, el separado
       // sobra: no generar otro esperando para la misma salida.
@@ -1733,7 +1987,11 @@ function terminalWaitingInfo(minsNow, served) {
       out.push({ terminal, arrivalDir, outDir,
         arrivalMin: hasArrival ? arrival : null,
         departureMin: hasDeparture ? departure : null,
-        turnaroundMin,
+        turnaroundMin, marginMin, nextOutMin: nextOut, leadMin,
+        // Necesario de verdad: separado con margen claro, o patron
+        // asimetrico de terminal (llegada 0 sin salida / salida sin
+        // llegada). Ese se genera siempre, haya fallos aprendidos.
+        necessary: !separateArriving || marginMin > 0.75,
         separateArriving: !!separateArriving });
     }
   }
@@ -1873,6 +2131,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
     if (this._gtfsMode === undefined) {
       this._gtfsMode = false;
       this._lastGtfsRefresh = 0;
+    }
+    // Generaciones retenidas sin pintar hasta confirmarse en otro
+    // refresco, en contextos con fallos aprendidos.
+    if (!this._pendingGenerations) {
+      this._pendingGenerations = { albolote: [], armilla: [] };
     }
     // Conteo estabilizado con histeresis (total/cocheras).
     if (!this._countStabilizer) {
@@ -2138,6 +2401,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
       return false;
     }
     if (this._depotMode) this._exitDepot();
+    if (!this._gtfsMode) {
+      // Cambio a horario GTFS: las generaciones en vivo pendientes
+      // se descartan sin registrar, no son fallos suyos.
+      for (const dir of ["albolote", "armilla"]) {
+        for (const tr of this._trains[dir]) {
+          resolveGenerationEvents(tr, null, null);
+        }
+      }
+      this._pendingGenerations = { albolote: [], armilla: [] };
+    }
     this._gtfsMode = true;
     this._noServiceSince = null;
     this._lastGtfsRefresh = now;
@@ -2306,6 +2579,14 @@ class MetroGranadaMapCard extends HTMLElementBase {
       this._noServiceSince = null;
       if (this._depotMode) this._exitDepot();
     }
+    // Generaciones pendientes al empezar el refresco: si al acabar
+    // ya no estan en ningun tren (desaparecio sin confirmarse,
+    // duplico a otro y se fusiono/suprimio), cuentan como fallo en
+    // su contexto. Las confirmadas se resuelven al emparejar.
+    const genSnapshot = this._isNewDataRefresh && !this._depotMode
+      ? ["albolote", "armilla"].flatMap((dir) =>
+          this._trains[dir].flatMap((tr) => pendingGenerationEvents(tr)))
+      : [];
     // Giro en terminal: el que ya llego a Armilla/Albolote pasa a
     // ser del sentido contrario (mismo marcador) y espera su
     // parada de giro en la terminal; el tren reconstruido que
@@ -2511,6 +2792,14 @@ class MetroGranadaMapCard extends HTMLElementBase {
           shown: best ? best.shown : s,
           marker: best ? best.marker : null,
           _isNew: !best,
+          _bornDeparting: bornDeparting,
+          // Generacion a aprender: nacido sin confirmacion en esta
+          // estacion/sentido; si venia de un tren ya pintado, se
+          // conservan sus generaciones pendientes (nacido, fantasma
+          // o esperando de terminal) hasta confirmarse o fallar.
+          _genEvents: best ? best._genEvents
+            : [makeGenerationEvent("born", dir,
+                generationStationIdx(s, model), now)],
           // Confirmacion para el conteo: nuevo = 1 refresco, aun no
           // cuenta; emparejado otra vez = confirmado.
           _seenRefreshes: best
@@ -2566,6 +2855,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
         // pinta en Cerrillo unos refrescos, no crear su duplicado.
         if (tr._isNew && tr.toCerrillo && tr.s <= cerrilloU + 0.9 &&
             this._cerrilloTransferredAt.some((t) => now - t < 180000)) {
+          resolveGenerationEvents(tr, null, false); // duplicado: fallo
           return false;
         }
         // Si ese metro ya giro en la terminal y espera/sale en
@@ -2582,10 +2872,88 @@ class MetroGranadaMapCard extends HTMLElementBase {
               waitingOpposite >= 1) ||
              (remainingToTerminal(tr.s, dir, model) <= 0.9 &&
               waitingOpposite >= terminalWaitingCapacity(dir)))) {
+          resolveGenerationEvents(tr, null, false); // duplicado: fallo
           return false;
         }
         return true;
       });
+      // Aprendizaje de generaciones en este sentido:
+      // - Emparejado otra vez con objetivo cercano: confirmado con
+      //   minutos reales, acierto. Emparejado pero con el objetivo
+      //   muy por detras y ya pasado el siguiente tramo: generado
+      //   de mas robando el objetivo del siguiente (el de Albolote
+      //   que llego a Vicuna), se retira y cuenta como fallo; el
+      //   tren de detras sigue como fantasma y recupera su objetivo.
+      // - Nacido en un contexto con fallos aprendidos: se retiene
+      //   sin pintar hasta verse confirmado en los refrescos que
+      //   exija el contexto; si en el siguiente refresco ya no
+      //   esta, era de mas y cuenta como fallo sin haber salido.
+      if (!this._pendingGenerations) {
+        this._pendingGenerations = { albolote: [], armilla: [] };
+      }
+      const pendingList = this._pendingGenerations[dir];
+      for (let i = matched.length - 1; i >= 0; i--) {
+        const tr = matched[i];
+        if (!tr._isNew) {
+          if (this._isNewDataRefresh &&
+              pendingGenerationEvents(tr).length) {
+            for (const e of pendingGenerationEvents(tr)) e.refreshes++;
+            const verdict = generationAdvanceVerdict(tr, dir, model, tr.s);
+            if (verdict === "confirm") {
+              resolveGenerationEvents(tr, null, true);
+            } else if (verdict === "kill") {
+              resolveGenerationEvents(tr, null, false);
+              matched.splice(i, 1);
+            }
+          }
+          continue;
+        }
+        const event = pendingGenerationEvents(tr)
+          .find((e) => e.kind === "born");
+        if (!event) continue;
+        // ¿Falto generar antes? Salida de terminal que nace sin
+        // esperando generado que la sirviera, o tren que aparece
+        // tras un hueco «-» sin fantasma que lo trajera: si luego
+        // se confirma con minutos reales, era real y habia que
+        // haberlo generado antes en ese contexto (falta). Si sobra
+        // y se retira, no cuenta falta. Al abrir la tarjeta no:
+        // aun no habia ocasion de generarlo.
+        if ((this._lastServiceCount || 0) > 0) {
+          if (tr._bornDeparting) {
+            event.miss = { kind: "terminal", dir,
+              stationIdx: terminalIdx(oppositeDir(dir)) };
+          } else if (nearDataGap(tr.s, dir, minutes, model)) {
+            event.miss = { kind: "ghost", dir,
+              stationIdx: event.stationIdx };
+          }
+        }
+        const gate = generationGateStep(pendingList, dir, tr.s,
+          event.stationIdx, now, this._isNewDataRefresh);
+        if (gate.action === "paint") continue;
+        if (gate.action === "confirm") {
+          // Confirmado en otro refresco con minutos reales: sale
+          // ya confirmado y cuenta como acierto del contexto. Pero
+          // estuvo retenido sin pintar: tambien fue una falta,
+          // habia que generarlo antes; eso baja la exigencia.
+          tr._genEvents = gate.candidate.events;
+          tr._seenRefreshes = Math.max(tr._seenRefreshes || 1, gate.seen);
+          recordGenerationMiss("born", dir, gate.candidate.stationIdx);
+          resolveGenerationEvents(tr, null, true);
+          continue;
+        }
+        gate.candidate.events = tr._genEvents;
+        matched.splice(i, 1); // retenido sin pintar hasta confirmarse
+      }
+      // Retenidos que ya no aparecen en este refresco: sobraban.
+      if (this._isNewDataRefresh) {
+        for (let i = pendingList.length - 1; i >= 0; i--) {
+          const p = pendingList[i];
+          if (p.lastSeen < now) {
+            resolveGenerationEvents({ _genEvents: p.events }, null, false);
+            pendingList.splice(i, 1);
+          }
+        }
+      }
       // Terminadores no emparejados cerca de Cerrillo: a cocheras por
       // el discontinuo, aunque el resto de la linea siga en servicio.
       if (dir === "albolote") {
@@ -2598,12 +2966,40 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // Trenes no emparejados dentro de un hueco «-»: fantasma que
       // sigue avanzando hasta 4 min en vez de tragarselo el hueco.
       const ghosts = old
-        .filter((o) => !used.has(o) && !o._sentToDepot &&
-          (!o.turnaround || o.turnaroundPhase === "departed") &&
-          ghostEligible(o, dir, minutes, model, now))
-        .map((o) => ({ ...o, _ghostOf: o, _isNew: false,
-                       s: o.s + sign * (now - o.t) / 60000, t: now,
-                       ghostSince: o.ghostSince || now }));
+        .filter((o) => {
+          if (used.has(o) || o._sentToDepot ||
+              (o.turnaround && o.turnaroundPhase !== "departed") ||
+              !ghostEligible(o, dir, minutes, model, now)) return false;
+          // Generado sin confirmar que ya paso el siguiente tramo
+          // sin objetivo: no se perpetua como fantasma (asi llego
+          // el de Albolote a Vicuna), desaparece y cuenta fallo.
+          if (pendingGenerationEvents(o).length &&
+              generationAdvanceVerdict(o, dir, model, null) === "kill") {
+            return false;
+          }
+          // En contexto con fallos, un nacido aun sin confirmar no
+          // se convierte en fantasma: eso perpetuaria el de mas.
+          const bornEvent = pendingGenerationEvents(o)
+            .find((e) => e.kind === "born");
+          if (bornEvent && (o._seenRefreshes || 0) <
+              generationConfirmRefreshes("born", dir,
+                bornEvent.stationIdx)) return false;
+          return true;
+        })
+        .map((o) => {
+          const ghost = { ...o, _ghostOf: o, _isNew: false,
+            s: o.s + sign * (now - o.t) / 60000, t: now,
+            ghostSince: o.ghostSince || now,
+            _genEvents: o._genEvents ? o._genEvents.slice() : [] };
+          // Generacion fantasma a aprender: acierto si reaparece en
+          // los minutos, fallo si se esfuma sin reaparecer.
+          if (!o.ghostSince) {
+            tagGeneration(ghost, "ghost", dir,
+              generationStationIdx(ghost.u !== undefined
+                ? ghost.u : ghost.shown, model), now);
+          }
+          return ghost;
+        });
       // Girado en terminal aun sin tren saliente que reclamar:
       // se queda parado en la terminal esperando su salida. El
       // que aun viene llegando no caduca: entre Juncaril y
@@ -2783,9 +3179,34 @@ class MetroGranadaMapCard extends HTMLElementBase {
         if (bornIdx >= 0) {
           outList[bornIdx] =
             makeTerminalWaitingTrain(outList[bornIdx], info, now);
+          // Generacion de terminal a aprender (el caso Albolote que
+          // sobro y avanzo a Vicuna): acierto si su salida se
+          // confirma con minutos, fallo si sobra/duplica.
+          const bornEvent = tagGeneration(outList[bornIdx], "terminal",
+            info.outDir, terminalIdx(info.terminal), now);
+          if (info.separateArriving && info.nextOutMin !== null &&
+              info.nextOutMin !== undefined &&
+              info.nextOutMin <= info.leadMin - 1) {
+            // Generado ya con la cuenta pasada: habia que generarlo
+            // antes; si se confirma, cuenta falta.
+            bornEvent.miss = { kind: "terminal", dir: info.outDir,
+              stationIdx: terminalIdx(info.terminal) };
+          }
           continue;
         }
-        outList.push(makeTerminalWaitingTrain(incoming, info, now));
+        const generatedWaiting =
+          makeTerminalWaitingTrain(incoming, info, now);
+        if (!incoming || info.separateArriving) {
+          const waitingEvent = tagGeneration(generatedWaiting,
+            "terminal", info.outDir, terminalIdx(info.terminal), now);
+          if (info.separateArriving && info.nextOutMin !== null &&
+              info.nextOutMin !== undefined &&
+              info.nextOutMin <= info.leadMin - 1) {
+            waitingEvent.miss = { kind: "terminal", dir: info.outDir,
+              stationIdx: terminalIdx(info.terminal) };
+          }
+        }
+        outList.push(generatedWaiting);
         if (!incoming) {
           // Descubierto ya esperando: estaba contado como aparcado
           // en cocheras. Se transfiere de cuenta sin animar una
@@ -2822,6 +3243,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // despertar de cocheras mira la suma, para que al salir el de
       // la terminal no despierte ademas uno de cocheras.
       assignTerminalWaitingSlots(this._trains);
+      // Auditoria de generaciones: la pendiente al empezar el
+      // refresco que ya no esta en ningun tren desaparecio sin
+      // confirmarse o duplico a otro: fallo en su contexto.
+      if (genSnapshot.length) {
+        const surviving = new Set(["albolote", "armilla"].flatMap((dir) =>
+          this._trains[dir].flatMap((tr) =>
+            (tr._genEvents || []).map((e) => e.id))));
+        for (const event of genSnapshot) {
+          if (!event.resolved && !surviving.has(event.id)) {
+            resolveGenerationEvents({ _genEvents: [event] }, null, false);
+          }
+        }
+      }
       // Conteo confirmado + histeresis: un tren nuevo (1 refresco)
       // se pinta pero aun no cuenta para total/cocheras; un
       // confirmado que desaparece sigue contando como fantasma
@@ -2918,6 +3352,9 @@ class MetroGranadaMapCard extends HTMLElementBase {
   // animacion por el ramal discontinuo que en modo nocturno total.
   _sendTrainToDepot(tr, now) {
     if (!tr || tr._sentToDepot) return null;
+    // Llego a Cerrillo/cocheras: el tren existia, generacion
+    // confirmada (no un fallo por desaparecer de la linea).
+    resolveGenerationEvents(tr, null, true);
     if (tr.marker && this._depot.some((d) => d.marker === tr.marker)) {
       tr._sentToDepot = true;
       return null;
@@ -2948,6 +3385,8 @@ class MetroGranadaMapCard extends HTMLElementBase {
     for (const dir of ["albolote", "armilla"]) {
       for (const tr of this._trains[dir]) {
         if (tr._sentToDepot) continue;
+        // Fin de servicio: no es fallo de la generacion.
+        resolveGenerationEvents(tr, null, null);
         incoming.push(makeDepotTrain(
           { ...tr, cerrilloDwellDone: true }, 0, modelFor(dir)));
       }
@@ -3104,6 +3543,20 @@ class MetroGranadaMapCard extends HTMLElementBase {
             // hacia Armilla, este espera en la terminal.
             const segmentBlocked = tr.turnaroundFrom === "armilla" &&
               singleTrackOccupied(this._trains, "armilla", modelT);
+            // Otro metro ya va por el primer tramo en este sentido:
+            // esa salida ya la sirve el, este esperando no sale
+            // detras con la misma cuenta atras (el generado de mas
+            // en Albolote que avanzo hasta Vicuna). Se queda como
+            // siguiente esperando y saldra con la cuenta siguiente.
+            const firstSegMin = Math.abs(
+              modelT.cum[terminalNextIdx(tr.turnaroundFrom)] - termS);
+            const firstSegmentOccupied = this._trains[dir].some((o) =>
+              o !== tr && !o._sentToDepot &&
+              // El que aun viene llegando a la terminal no ocupa la
+              // salida; el que ya salio (departed o normal) si.
+              !(o.turnaround && o.turnaroundPhase !== "departed") &&
+              Math.abs((o.u !== undefined ? o.u : o.shown) - termS) <=
+                firstSegMin + 0.35);
             // Empieza a andar cuando la siguiente estacion marca
             // el adelanto aprendido del primer tramo (Juncaril 3
             // sentido Armilla / Fernando 3 sentido Albolote hoy),
@@ -3145,6 +3598,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
               !tr.turnaroundSince ||
               now - tr.turnaroundSince >= 20000;
             if (!(tr.turnaroundPhase === "dwell" && !segmentBlocked &&
+                  !firstSegmentOccupied &&
                   !countdownServed && dwellVisible &&
                   ((tr.turnaroundClaimed && turnaroundReady(tr, now)) ||
                    departureDue))) {
@@ -3299,6 +3753,17 @@ class MetroGranadaMapCard extends HTMLElementBase {
           } else if (tr.singleTrackHeld) {
             delete tr.singleTrackHeld;
           }
+          // Generado sin confirmar que ya paso el siguiente tramo
+          // sin que ningun refresco lo confirmara: sobra, se retira
+          // antes de seguir avanzando (generado en Albolote, no
+          // llega a Vicuna) y cuenta como fallo en su contexto.
+          if (pendingGenerationEvents(tr).length &&
+              generationAdvanceVerdict(tr, dir, modelFor(dir), null) ===
+                "kill") {
+            resolveGenerationEvents(tr, null, false);
+            tr._genKilled = true;
+            continue;
+          }
           if (remainingToTerminal(tr.u, dir) <= 0.02) {
             if (!tr.terminalArrivedAt) tr.terminalArrivedAt = now;
           } else if (remainingToTerminal(tr.u, dir) > 0.1) {
@@ -3324,7 +3789,8 @@ class MetroGranadaMapCard extends HTMLElementBase {
           this._paintTrain(tr, color, tooltip);
           alive.add(tr.marker);
         }
-        this._trains[dir] = this._trains[dir].filter((tr) => !tr._sentToDepot);
+        this._trains[dir] = this._trains[dir]
+          .filter((tr) => !tr._sentToDepot && !tr._genKilled);
         // Retirar marcadores de trenes que ya no estan
         if (this._markers && this._markers[dir]) {
           for (const m of this._markers[dir]) if (!alive.has(m)) this._map.removeLayer(m);
@@ -3364,6 +3830,14 @@ if (typeof module !== "undefined" && module.exports) {
     isDepotWakeTime,
     COUNT_CONFIRM_REFRESHES, COUNT_GTFS_JUMP_REFRESHES,
     createCountStabilizer, updateCountStabilizer, trainCountsForFleet,
+    GENERATION_LEARNING_STORAGE_KEY, loadGenerationLearning,
+    generationStationIdx, generationContextKey, generationStats,
+    recordGenerationOutcome, recordGenerationMiss,
+    generationConfirmRefreshes, generationGateStep,
+    terminalGenerationMarginMin, terminalGenerationEarlyMin,
+    makeGenerationEvent, tagGeneration,
+    resolveGenerationEvents, pendingGenerationEvents,
+    generationTargetConfirms, generationAdvanceVerdict,
     COLOR_ARMILLA, COLOR_ALBOLOTE, COLOR_CERRILLO, cerrilloFlags,
     cerrilloTransferDue, nextDepotSlot, makeDepotTrain,
     oppositeDir, terminalS, terminalIdx, remainingToTerminal,
