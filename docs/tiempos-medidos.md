@@ -1,7 +1,7 @@
-# Tiempos medidos por Eloy una vez (2026-12-25)
+# Tiempos medidos manualmente una vez
 
-Segmentos entre estaciones (segundos, parada incluida), deducidos de su tabla:
-las dos columnas dan los mismos tiempos por tramo y el total Albolote–Armilla
+Segmentos entre estaciones,
+total Albolote–Armilla
 es 2820 s = 47:00.
 
 | Tramo | s |
