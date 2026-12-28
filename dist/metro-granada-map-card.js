@@ -1761,6 +1761,21 @@ function makeTurnaroundTrain(tr, fromDir, now, storage) {
     createdAt: tr.createdAt || now,
   };
 }
+// Al darse la vuelta en Armilla o Albolote el marcador parpadea
+// suave entre azul y rojo unos 30 s (la animacion CSS alterna los
+// dos colores) y despues queda fijo con el color del nuevo
+// sentido. Solo durante la parada de giro: el que aun viene
+// llegando conserva su color, y el esperando inferido descubierto
+// ya en la terminal con la parada cumplida (turnaroundSince en el
+// pasado) no parpadea, porque su vuelta ya paso.
+const TURNAROUND_BLINK_MS = 30000;
+function turnaroundBlinkActive(tr, now) {
+  return !!tr && !!tr.turnaround && tr.turnaroundPhase === "dwell" &&
+    tr.turnaroundSince !== undefined && tr.turnaroundSince !== null &&
+    isFinite(tr.turnaroundSince) &&
+    now - tr.turnaroundSince >= 0 &&
+    now - tr.turnaroundSince < TURNAROUND_BLINK_MS;
+}
 function turnaroundReady(tr, now) {
   return !!tr && tr.turnaround && tr.turnaroundPhase === "dwell" &&
     tr.turnaroundSince !== undefined &&
@@ -2311,11 +2326,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
     this._updateData();
   }
   getCardSize() { return 8; }
-  _trainIcon(color, size = 26) {
+  _trainIcon(color, size = 26, blink = false) {
     const px = Math.round(size);
     return this._L.divIcon({ className: "", iconSize: [px, px],
       iconAnchor: [px / 2, px / 2],
-      html: `<div class="train" style="background:${color};width:${px}px;height:${px}px;font-size:${Math.max(6, Math.round(px * 15 / 26))}px;border-width:${px < 16 ? 1 : 2}px">🚇</div>` });
+      html: `<div class="train${blink ? " train-turning" : ""}" style="background:${color};width:${px}px;height:${px}px;font-size:${Math.max(6, Math.round(px * 15 / 26))}px;border-width:${px < 16 ? 1 : 2}px">🚇</div>` });
   }
   // Los aparcados en cocheras escalan con el zoom: tamano normal (26)
   // al acercar (zoom >= 15) y mas pequeno al alejar, con minimo
@@ -2326,13 +2341,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
   }
   // Repinta el marcador solo si cambia el color (p. ej. un tren pasa
   // a ser de Cerrillo) o el tamano, y deja su tooltip al dia.
-  _paintTrain(tr, color, tooltip, size = 26) {
+  _paintTrain(tr, color, tooltip, size = 26, blink = false) {
     if (!tr.marker) return;
     const px = Math.round(size);
-    if (tr._colorShown !== color || tr._sizeShown !== px) {
-      tr.marker.setIcon(this._trainIcon(color, px));
+    if (tr._colorShown !== color || tr._sizeShown !== px ||
+        !!tr._blinkShown !== !!blink) {
+      tr.marker.setIcon(this._trainIcon(color, px, blink));
       tr._colorShown = color;
       tr._sizeShown = px;
+      tr._blinkShown = !!blink;
     }
     if (tr._tooltipShown !== tooltip) {
       tr.marker.bindTooltip(tooltip);
@@ -2376,6 +2393,9 @@ class MetroGranadaMapCard extends HTMLElementBase {
         .train{width:26px;height:26px;border-radius:50%;border:2px solid #fff;color:#fff;
           display:flex;align-items:center;justify-content:center;font-size:15px;
           box-shadow:0 1px 5px rgba(0,0,0,.5)}
+        /* Giro en terminal: parpadeo suave azul<->rojo unos 30 s */
+        @keyframes metro-turn{from{background:${COLOR_ARMILLA}}to{background:${COLOR_ALBOLOTE}}}
+        .train-turning{animation:metro-turn .55s ease-in-out infinite alternate}
         .stlabel{background:rgba(255,255,255,.85);border:none;box-shadow:none;font-size:11px;padding:1px 4px}
         .stminutes{background:rgba(255,255,255,.88);border:1px solid rgba(0,0,0,.18);
           border-radius:6px;box-shadow:0 1px 3px rgba(0,0,0,.25);font-size:11px;
@@ -2595,13 +2615,18 @@ class MetroGranadaMapCard extends HTMLElementBase {
       const tooltip = (tr.toCerrillo ? "→ Cerrillo Maracena"
         : gt.dir === "armilla" ? "→ Armilla" : "→ Albolote") +
         " · horario GTFS";
+      // Parada final GTFS en Armilla/Albolote (30 s): parpadea
+      // azul<->rojo como el giro en vivo.
+      const gtfsBlink = !!gt.dwelling && !tr.toCerrillo &&
+        (gt.stopIdx === 0 || gt.stopIdx === STATIONS.length - 1);
       if (!tr.marker) {
         tr.marker = this._L.marker(posAt(tr.shown, gt.dir), {
-          icon: this._trainIcon(color), zIndexOffset: 1000,
+          icon: this._trainIcon(color, 26, gtfsBlink), zIndexOffset: 1000,
         }).addTo(this._map);
         tr._colorShown = color;
+        tr._blinkShown = gtfsBlink;
       } else tr.marker.setLatLng(posAt(tr.shown, gt.dir));
-      this._paintTrain(tr, color, tooltip);
+      this._paintTrain(tr, color, tooltip, 26, gtfsBlink);
       alive.add(tr.marker);
     }
     for (const dir of ["albolote", "armilla"]) {
@@ -3047,6 +3072,7 @@ class MetroGranadaMapCard extends HTMLElementBase {
           skipTerminalDwell: bornDeparting || bornHeldAtArmilla ||
             !!(best && best.skipTerminalDwell) || undefined,
           _colorShown: best ? best._colorShown : undefined,
+          _blinkShown: best ? best._blinkShown : undefined,
           _tooltipShown: best ? best._tooltipShown : undefined,
           // La retencion ante la siguiente estacion sobrevive al
           // refresco: si se perdia, heldSince se reiniciaba en
@@ -3886,14 +3912,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
                   !countdownServed && dwellVisible &&
                   ((tr.turnaroundClaimed && turnaroundReady(tr, now)) ||
                    departureDue))) {
+              const holdBlink = turnaroundBlinkActive(tr, now);
               if (!tr.marker) {
                 tr.marker = this._L.marker(posAt(tr.shown, dir), {
-                  icon: this._trainIcon(holdColor),
+                  icon: this._trainIcon(holdColor, 26, holdBlink),
                   zIndexOffset: 1000,
                 }).addTo(this._map);
                 tr._colorShown = holdColor;
+                tr._blinkShown = holdBlink;
               } else tr.marker.setLatLng(posAt(tr.shown, dir));
-              this._paintTrain(tr, holdColor, holdTooltip);
+              this._paintTrain(tr, holdColor, holdTooltip, 26, holdBlink);
               alive.add(tr.marker);
               continue;
             }
@@ -4136,6 +4164,7 @@ if (typeof module !== "undefined" && module.exports) {
     cerrilloTransferDue, nextDepotSlot, makeDepotTrain,
     oppositeDir, terminalS, terminalIdx, remainingToTerminal,
     turnaroundDwellMs, makeTurnaroundTrain, turnaroundReady,
+    TURNAROUND_BLINK_MS, turnaroundBlinkActive,
     canClaimTurnaround, loadTurnaroundLearned,
     terminalWaitingInfo, terminalDepartureMin, terminalArrivalMin,
     terminalNextIdx, terminalDepartureLeadMin, terminalDepartureLeadSec,
