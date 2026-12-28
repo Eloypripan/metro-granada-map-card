@@ -191,6 +191,25 @@ function stationIndexAt(s, model) {
   const seg = Math.max(0.01, model.cum[i] - model.cum[i - 1]);
   return (i - 1) + Math.max(0, Math.min(1, (s - model.cum[i - 1]) / seg));
 }
+// Tramo central Cerrillo de Maracena (5) - Fernando de los Rios
+// (24): orden de Eloy (2026-12-28), entre esas dos estaciones no
+// puede desaparecer ningun metro pintado. Un tren ahi dentro no se
+// borra por falta de objetivo, hueco «-» ni fusion: sigue como
+// fantasma (sin caducidad de los 4 min) hasta reaparecer en los
+// minutos o salir del tramo, en ambos sentidos.
+const CENTRAL_STRETCH_MIN_IDX = 5; // Cerrillo de Maracena
+const CENTRAL_STRETCH_MAX_IDX = 24; // Fernando de los Rios
+function inCentralStretch(u, model, marginMin) {
+  if (!isFinite(u) || !model) return false;
+  const margin = marginMin || 0;
+  return u >= model.cum[CENTRAL_STRETCH_MIN_IDX] - margin &&
+    u <= model.cum[CENTRAL_STRETCH_MAX_IDX] + margin;
+}
+function trainInCentralStretch(tr, model, marginMin) {
+  if (!tr) return false;
+  return inCentralStretch(
+    tr.u !== undefined ? tr.u : tr.shown, model, marginMin);
+}
 // Distancia minima en el mismo sentido: ceros simultaneos en
 // estaciones cercanas amontonaban dos trenes pegados (con frecuencia
 // de ~7 min no puede haber dos a menos de 2 estaciones). Se fusionan
@@ -214,15 +233,30 @@ function mergeClosePositions(positions, model, maxTimeGap) {
     // si les separa mas de 1,2 min de recorrido.
     const arrivingTurn = (x) => !!(x && x.tr && x.tr.turnaround &&
       x.tr.turnaroundPhase === "arriving");
+    // En el tramo central Cerrillo-Fernando la fusion tampoco
+    // puede tragarse un metro pintado: dos trenes ya establecidos
+    // ahi dentro no se fusionan aunque queden cerca (ceros
+    // simultaneos, hueco «-» que junta al fantasma con el
+    // siguiente). Solo se fusiona un recien nacido contra el
+    // establecido, que es su duplicado, y se conserva el
+    // establecido (su marcador y su reloj), sin duplicar.
+    const established = (x) => !!(x && x.tr && !x.tr._isNew);
+    const centralPair = !!last &&
+      inCentralStretch(last.s, model) && inCentralStretch(p.s, model);
     const protectedPair = !!last && (arrivingTurn(p) !== arrivingTurn(last) ||
-      (Math.min(p.s, last.s) <= model.cum[1] && p.s - last.s > 1.2));
+      (Math.min(p.s, last.s) <= model.cum[1] && p.s - last.s > 1.2) ||
+      (centralPair && established(last) && established(p)));
     if (last && !protectedPair &&
         stationIndexAt(p.s, model) - stationIndexAt(last.s, model) < MIN_TRAIN_STATIONS &&
         (maxTimeGap === undefined || p.s - last.s < maxTimeGap)) {
       const w = last.w + p.w;
       last.s = (last.s * last.w + p.s * p.w) / w;
       const endsCerrillo = (last.tr && last.tr.toCerrillo) || (p.tr && p.tr.toCerrillo);
-      if (p.w > last.w && p.tr) last.tr = p.tr;
+      if (centralPair && established(last) && !established(p)) {
+        // Duplicado recien nacido: manda el tren ya pintado.
+      } else if (centralPair && established(p) && !established(last)) {
+        last.tr = p.tr;
+      } else if (p.w > last.w && p.tr) last.tr = p.tr;
       if (last.tr && endsCerrillo) last.tr.toCerrillo = true;
       last.w = w;
     } else out.push({ s: p.s, w: p.w, tr: p.tr });
@@ -244,6 +278,13 @@ function nearDataGap(u, direction, minutes, model) {
 function ghostEligible(train, direction, minutes, model, now) {
   const u = train.u !== undefined ? train.u : train.shown;
   const remaining = direction === "armilla" ? model.total - u : u;
+  // Tramo central Cerrillo-Fernando: nunca desaparece por falta
+  // de objetivo o hueco «-», ni siquiera pasados los 4 min de
+  // fantasma. Sigue avanzando como fantasma hasta reaparecer en
+  // los minutos o salir del tramo (margen de 0,5 min tras cada
+  // extremo para que no se esfume justo al cruzarlo entre
+  // refrescos); fuera ya mandan las reglas de siempre.
+  if (inCentralStretch(u, model, 0.5)) return true;
   if (train.ghostSince && now - train.ghostSince > GHOST_MAX_MS) return false;
   // En el tramo Albolote-Juncaril ningun tren desaparece por un
   // refresco sin su objetivo (hueco «-», implicacion unica
@@ -940,6 +981,10 @@ function generationAdvanceVerdict(tr, dir, model, targetS) {
   if (generationTargetConfirms(tr, dir, targetS)) return "confirm";
   const sign = dir === "armilla" ? 1 : -1;
   const u = tr.u !== undefined ? tr.u : tr.shown;
+  // En el tramo central Cerrillo-Fernando ningun metro pintado se
+  // retira por no confirmarse: sigue hasta reaparecer o salir del
+  // tramo, aunque su generacion siga pendiente de aprender.
+  if (inCentralStretch(u, model, 0.5)) return "unconfirmed";
   for (const event of pending) {
     const originS = model.cum[event.stationIdx];
     const nextIdx = dir === "armilla"
@@ -2822,8 +2867,21 @@ class MetroGranadaMapCard extends HTMLElementBase {
           const inTerminalApproach = !oActiveTurn &&
             remainingToTerminal(ou, dir, model) <= approachSegMin + 0.35 &&
             sign * (s - ou) >= -0.35;
+          // Fantasma del tramo central Cerrillo-Fernando que
+          // reaparece tras un hueco «-» largo (retenido en paradas
+          // o con los minutos saltando): su objetivo puede quedar
+          // a mas de 3 min del tren pintado y, con el limite de
+          // siempre, nacia un duplicado mientras el fantasma
+          // seguia pintado. En el tramo central el limite sube a
+          // 4,5 min para que lo reclame el mismo tren, sin
+          // duplicar; la frecuencia normal (~7 min) deja el tren
+          // siguiente fuera de ese alcance.
+          const centralRematch = !oActiveTurn &&
+            inCentralStretch(ou, model, 0.5) &&
+            inCentralStretch(s, model, 0.5);
           const limit = oActiveTurn ? TERMINAL_CLAIM_MIN + 0.1
-            : inTerminalApproach ? approachSegMin + 1.25 : 3;
+            : inTerminalApproach ? approachSegMin + 1.25
+            : centralRematch ? 4.5 : 3;
           // Prioridad del girado solo junto a la terminal: si el
           // objetivo ya va por el tramo Albolote-Juncaril y hay
           // un tren normal cerca de el, es ese tren, no el
@@ -3119,7 +3177,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // se convierte en fantasma: eso perpetuaria el de mas.
           const bornEvent = pendingGenerationEvents(o)
             .find((e) => e.kind === "born");
-          if (bornEvent && (o._seenRefreshes || 0) <
+          // ...salvo en el tramo central Cerrillo-Fernando, donde
+          // un metro ya pintado no desaparece: pasa a fantasma
+          // igual que los demas hasta reaparecer o salir.
+          if (bornEvent && !trainInCentralStretch(o, model, 0.5) &&
+              (o._seenRefreshes || 0) <
               generationConfirmRefreshes("born", dir,
                 bornEvent.stationIdx)) return false;
           return true;
@@ -4020,6 +4082,8 @@ if (typeof module !== "undefined" && module.exports) {
     BASE_DWELL_SEC, SAFETY_DELAY_SEC, blendLearned, buildTimingModel, reconstruct,
     posAt, displayS, parseMinutes, capBeforeNextStation, nextStationInfo,
     stationIndexAt, mergeClosePositions, effectiveDwell, minMeasuredDwell, nearDataGap, ghostEligible, GHOST_MAX_MS,
+    CENTRAL_STRETCH_MIN_IDX, CENTRAL_STRETCH_MAX_IDX,
+    inCentralStretch, trainInCentralStretch,
     DEPOT_LINE, DEPOT_SMOOTH, DEPOT_JUNCTION, DEPOT_YARD_LINES, DEPOT_YARD_TRACKS, depotJunctionU, depotPointAt, depotSlotPos, depotCenterPos, depotTrainPos, depotStep,
     SOUTH_EXTENSION_LINE, SOUTH_EXTENSION_SMOOTH, SOUTH_EXTENSION_STATIONS,
     isNoService, nightGraceMs, CERRILLO_IDX,
