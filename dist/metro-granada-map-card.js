@@ -1752,8 +1752,17 @@ function makeTurnaroundTrain(tr, fromDir, now, storage) {
     turnaround: true,
     turnaroundFrom: fromDir,
     turnaroundPhase: atTerminal ? "dwell" : "arriving",
-    turnaroundSince: atTerminal
-      ? (tr.terminalArrivedAt || now) : undefined,
+    // La parada de giro (y su parpadeo azul/rojo de 30 s) empieza
+    // cuando se convierte en esperando, no cuando el reloj lo
+    // retuvo en la estacion: si terminalArrivedAt era de hace mas
+    // de 30 s (retenido ante Armilla con los minutos ya contando
+    // el siguiente), el parpadeo nacia caducado y la salida podia
+    // dispararse en el mismo frame, como si se volatilizara al
+    // llegar. La llegada real se guarda aparte para aprender el
+    // tiempo de vuelta.
+    turnaroundSince: atTerminal ? now : undefined,
+    turnaroundArrivedAt: tr.turnaroundArrivedAt ||
+      tr.terminalArrivedAt || (atTerminal ? now : undefined),
     turnaroundDwellMs: tr.turnaround && tr.turnaroundDwellMs
       ? tr.turnaroundDwellMs : turnaroundDwellMs(fromDir, storage),
     turnaroundClaimed: false,
@@ -2259,8 +2268,11 @@ function makeTerminalWaitingTrain(existing, info, now, storage) {
     // giro esta cumplida y no hay que retenerlo otro minuto.
     turnaroundSince: base.turnaroundSince !== undefined
       ? base.turnaroundSince
-      : (info.departureMin !== null && info.departureMin !== undefined &&
-         info.departureMin <= 1
+      : (!existing && info.departureMin !== null &&
+         info.departureMin !== undefined && info.departureMin <= 1
+        // Solo el inferido descubierto ya esperando trae la parada
+        // cumplida; un tren real que acaba de llegar gira ahora y
+        // parpadea sus 30 s, no sale en el mismo frame.
         ? now - (base.turnaroundDwellMs || 60000) : now),
     terminalWaitingInferred: true,
     terminalWaitingDepartureMin: info.departureMin,
@@ -2343,6 +2355,16 @@ class MetroGranadaMapCard extends HTMLElementBase {
   // a ser de Cerrillo) o el tamano, y deja su tooltip al dia.
   _paintTrain(tr, color, tooltip, size = 26, blink = false) {
     if (!tr.marker) return;
+    // Si se pinta, tiene que estar en el mapa: al girar en
+    // terminal el tren cambia de lista de sentido conservando su
+    // marcador, y la limpieza de marcadores de la lista antigua
+    // lo borraba del mapa sin que nadie lo volviera a anadir
+    // (setLatLng/setIcon sobre una capa fuera del mapa no la
+    // repone): el metro llegaba a Armilla y se volatilizaba
+    // aunque el objeto seguia esperando y parpadeando.
+    if (this._map && !this._map.hasLayer(tr.marker)) {
+      tr.marker.addTo(this._map);
+    }
     const px = Math.round(size);
     if (tr._colorShown !== color || tr._sizeShown !== px ||
         !!tr._blinkShown !== !!blink) {
@@ -2955,9 +2977,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
           const distOut = Math.abs(s - terminalS(best.turnaroundFrom, model));
           if (distOut >= 0.75) {
             const departAt = now - distOut * 60000;
-            if (departAt > best.turnaroundSince) {
+            const arrivedAt = best.turnaroundArrivedAt ||
+              best.turnaroundSince;
+            if (departAt > arrivedAt) {
               recordTurnaroundObserved(best.turnaroundFrom,
-                (departAt - best.turnaroundSince) / 1000);
+                (departAt - arrivedAt) / 1000);
               best.turnaroundObserved = true;
             }
           }
@@ -3057,6 +3081,8 @@ class MetroGranadaMapCard extends HTMLElementBase {
           turnaroundFrom: bestActiveTurn ? best.turnaroundFrom : undefined,
           turnaroundPhase: bestActiveTurn ? best.turnaroundPhase : undefined,
           turnaroundSince: bestActiveTurn ? best.turnaroundSince : undefined,
+          turnaroundArrivedAt: bestActiveTurn
+            ? best.turnaroundArrivedAt : undefined,
           turnaroundDwellMs: bestActiveTurn ? best.turnaroundDwellMs : undefined,
           turnaroundClaimed: bestActiveTurn ? true : undefined,
           turnaroundObserved: bestActiveTurn ? best.turnaroundObserved : undefined,
@@ -3264,7 +3290,12 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // el saliente ya nacio como duplicado en el otro sentido
       // hace poco y aun esta junto a la terminal, se funde con el.
       const oppDir = oppositeDir(dir);
-      if (!minsNow[oppDir].every((m) => m === null)) {
+      // En Armilla gira aunque el sentido Albolote venga todo a
+      // «-» (como en la conversion de ya llegado de arriba): si
+      // no, quedaba fantasma en sentido Armilla y al llegar a la
+      // terminal dependia de otro refresco para convertirse.
+      if (dir === "armilla" ||
+          !minsNow[oppDir].every((m) => m === null)) {
         for (const o of old) {
           const ou0 = o.u !== undefined ? o.u : o.shown;
           if (used.has(o) || o._sentToDepot ||
@@ -3787,6 +3818,19 @@ class MetroGranadaMapCard extends HTMLElementBase {
           break;
         }
       }
+      // Marcadores vivos en AMBOS sentidos: al girar en terminal
+      // (o al convertirse un llegando en esperando) el tren pasa
+      // de una lista a la otra con el mismo marcador, y limpiar
+      // por sentido borraba ese marcador al procesar la lista
+      // antigua. La limpieza se hace una sola vez al final,
+      // contra el conjunto global.
+      const aliveAll = new Set();
+      // Copia: this._markers[dir] se sustituye al final de cada
+      // sentido y mutaria el conjunto viejo si fuera el mismo.
+      const oldMarkers = {
+        albolote: new Set((this._markers || {}).albolote || []),
+        armilla: new Set((this._markers || {}).armilla || []),
+      };
       for (const dir of ["albolote", "armilla"]) {
         const sign = dir === "armilla" ? 1 : -1;
         const dirColor = dir === "armilla" ? COLOR_ARMILLA : COLOR_ALBOLOTE;
@@ -3814,7 +3858,13 @@ class MetroGranadaMapCard extends HTMLElementBase {
               if (remainingToTerminal(tr.u, tr.turnaroundFrom, modelT) <= 0.02) {
                 tr.u = termS;
                 tr.turnaroundPhase = "dwell";
-                tr.turnaroundSince = tr.terminalArrivedAt || now;
+                // Parada de giro y parpadeo desde que llega de
+                // verdad a la terminal, no desde una retencion
+                // anterior en la estacion.
+                tr.turnaroundSince = now;
+                if (!tr.turnaroundArrivedAt) {
+                  tr.turnaroundArrivedAt = tr.terminalArrivedAt || now;
+                }
               }
               tr.shown = tr.turnaroundPhase === "dwell"
                 ? terminalWaitingShownS(tr, modelT)
@@ -4111,12 +4161,20 @@ class MetroGranadaMapCard extends HTMLElementBase {
         }
         this._trains[dir] = this._trains[dir]
           .filter((tr) => !tr._sentToDepot && !tr._genKilled);
-        // Retirar marcadores de trenes que ya no estan
-        if (this._markers && this._markers[dir]) {
-          for (const m of this._markers[dir]) if (!alive.has(m)) this._map.removeLayer(m);
-        }
+        for (const m of alive) aliveAll.add(m);
         this._markers = this._markers || {};
         this._markers[dir] = alive;
+      }
+      // Retirar marcadores de trenes que ya no estan en ningun
+      // sentido (los transferidos a cocheras ya se quitaron de
+      // _markers en _sendTrainToDepot, asi que no se borran aqui).
+      for (const dir of ["albolote", "armilla"]) {
+        for (const m of oldMarkers[dir] || []) {
+          if (!aliveAll.has(m) &&
+              !(this._depot || []).some((tr) => tr.marker === m)) {
+            this._map.removeLayer(m);
+          }
+        }
       }
     };
     step();
