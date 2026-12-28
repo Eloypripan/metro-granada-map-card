@@ -191,14 +191,17 @@ function stationIndexAt(s, model) {
   const seg = Math.max(0.01, model.cum[i] - model.cum[i - 1]);
   return (i - 1) + Math.max(0, Math.min(1, (s - model.cum[i - 1]) / seg));
 }
-// Tramo central Cerrillo de Maracena (5) - Fernando de los Rios
-// (24): orden de Eloy (2026-12-28), entre esas dos estaciones no
-// puede desaparecer ningun metro pintado. Un tren ahi dentro no se
-// borra por falta de objetivo, hueco «-» ni fusion: sigue como
-// fantasma (sin caducidad de los 4 min) hasta reaparecer en los
-// minutos o salir del tramo, en ambos sentidos.
+// Tramo protegido Cerrillo de Maracena (5) - Armilla (25):
+// orden de Eloy (2026-12-28), primero entre Cerrillo y Fernando
+// de los Rios y ampliada el mismo dia a Armilla y todo el tramo
+// hasta Cerrillo: ahi dentro no puede desaparecer ningun metro
+// pintado, en ambos sentidos. Un tren ahi no se borra por falta
+// de objetivo, hueco «-», fusion ni generacion sin confirmar:
+// sigue como fantasma (sin caducidad de los 4 min) hasta
+// reaparecer en los minutos o salir del tramo; en Armilla solo
+// sale por giro en terminal, cocheras o fin de servicio.
 const CENTRAL_STRETCH_MIN_IDX = 5; // Cerrillo de Maracena
-const CENTRAL_STRETCH_MAX_IDX = 24; // Fernando de los Rios
+const CENTRAL_STRETCH_MAX_IDX = 25; // Armilla (terminal incluida)
 function inCentralStretch(u, model, marginMin) {
   if (!isFinite(u) || !model) return false;
   const margin = marginMin || 0;
@@ -233,7 +236,7 @@ function mergeClosePositions(positions, model, maxTimeGap) {
     // si les separa mas de 1,2 min de recorrido.
     const arrivingTurn = (x) => !!(x && x.tr && x.tr.turnaround &&
       x.tr.turnaroundPhase === "arriving");
-    // En el tramo central Cerrillo-Fernando la fusion tampoco
+    // En el tramo protegido Cerrillo-Armilla la fusion tampoco
     // puede tragarse un metro pintado: dos trenes ya establecidos
     // ahi dentro no se fusionan aunque queden cerca (ceros
     // simultaneos, hueco «-» que junta al fantasma con el
@@ -278,12 +281,14 @@ function nearDataGap(u, direction, minutes, model) {
 function ghostEligible(train, direction, minutes, model, now) {
   const u = train.u !== undefined ? train.u : train.shown;
   const remaining = direction === "armilla" ? model.total - u : u;
-  // Tramo central Cerrillo-Fernando: nunca desaparece por falta
-  // de objetivo o hueco «-», ni siquiera pasados los 4 min de
-  // fantasma. Sigue avanzando como fantasma hasta reaparecer en
-  // los minutos o salir del tramo (margen de 0,5 min tras cada
-  // extremo para que no se esfume justo al cruzarlo entre
-  // refrescos); fuera ya mandan las reglas de siempre.
+  // Tramo protegido Cerrillo-Armilla (terminal incluida): nunca
+  // desaparece por falta de objetivo o hueco «-», ni siquiera
+  // pasados los 4 min de fantasma, tampoco entre Fernando y
+  // Armilla ni parado en Armilla. Sigue avanzando como fantasma
+  // hasta reaparecer en los minutos, girar en Armilla o salir
+  // del tramo por Cerrillo (margen de 0,5 min tras ese extremo
+  // para que no se esfume justo al cruzarlo entre refrescos);
+  // fuera ya mandan las reglas de siempre.
   if (inCentralStretch(u, model, 0.5)) return true;
   if (train.ghostSince && now - train.ghostSince > GHOST_MAX_MS) return false;
   // En el tramo Albolote-Juncaril ningun tren desaparece por un
@@ -981,9 +986,11 @@ function generationAdvanceVerdict(tr, dir, model, targetS) {
   if (generationTargetConfirms(tr, dir, targetS)) return "confirm";
   const sign = dir === "armilla" ? 1 : -1;
   const u = tr.u !== undefined ? tr.u : tr.shown;
-  // En el tramo central Cerrillo-Fernando ningun metro pintado se
-  // retira por no confirmarse: sigue hasta reaparecer o salir del
-  // tramo, aunque su generacion siga pendiente de aprender.
+  // En el tramo protegido Cerrillo-Armilla ningun metro pintado
+  // se retira por no confirmarse, tampoco el generado en Armilla
+  // o entre Fernando y Armilla: sigue hasta reaparecer, girar en
+  // terminal o salir del tramo, aunque su generacion siga
+  // pendiente de aprender.
   if (inCentralStretch(u, model, 0.5)) return "unconfirmed";
   for (const event of pending) {
     const originS = model.cum[event.stationIdx];
@@ -2753,10 +2760,18 @@ class MetroGranadaMapCard extends HTMLElementBase {
     // ser del sentido contrario (mismo marcador) y espera su
     // parada de giro en la terminal; el tren reconstruido que
     // salga de ahi lo reclamara en el emparejamiento, sin duplicar.
+    // En Armilla gira y espera ahi aunque los minutos de salida
+    // se hayan perdido (todo «-» sentido Albolote) o no haya
+    // salido el 0 de llegada: sin esto quedaba en sentido Armilla
+    // pegado a la terminal y podia esfumarse entre Fernando y
+    // Armilla al perderse su objetivo; convertido, el esperando
+    // en Armilla no caduca (ver waiting) y solo sale por su
+    // salida, a cocheras o por fin de servicio.
     if (!this._depotMode) {
       for (const dir of ["albolote", "armilla"]) {
         const opp = oppositeDir(dir);
-        if (minsNow[opp].every((m) => m === null)) continue;
+        if (dir !== "armilla" &&
+            minsNow[opp].every((m) => m === null)) continue;
         const modelT = modelFor(dir);
         const staying = [];
         for (const o of this._trains[dir]) {
@@ -2792,7 +2807,11 @@ class MetroGranadaMapCard extends HTMLElementBase {
         this._trains[dir] = this._trains[dir]
           .filter((o) => !o._sentToDepot &&
             ((o.turnaround && o.turnaroundPhase !== "departed" &&
-              (o.turnaroundPhase === "arriving" ||
+              // En Armilla no desaparece ninguno: el esperando en
+              // esa terminal no caduca a los 20 min, solo sale por
+              // giro/salida, cocheras o fin de servicio.
+              (o.turnaroundFrom === "armilla" ||
+               o.turnaroundPhase === "arriving" ||
                now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS)) ||
              ghostEligible(o, dir, minutes, model0, now)))
           .map((o) => o.turnaround && o.turnaroundPhase !== "departed" ? o
@@ -2867,12 +2886,12 @@ class MetroGranadaMapCard extends HTMLElementBase {
           const inTerminalApproach = !oActiveTurn &&
             remainingToTerminal(ou, dir, model) <= approachSegMin + 0.35 &&
             sign * (s - ou) >= -0.35;
-          // Fantasma del tramo central Cerrillo-Fernando que
+          // Fantasma del tramo protegido Cerrillo-Armilla que
           // reaparece tras un hueco «-» largo (retenido en paradas
           // o con los minutos saltando): su objetivo puede quedar
           // a mas de 3 min del tren pintado y, con el limite de
           // siempre, nacia un duplicado mientras el fantasma
-          // seguia pintado. En el tramo central el limite sube a
+          // seguia pintado. En el tramo protegido el limite sube a
           // 4,5 min para que lo reclame el mismo tren, sin
           // duplicar; la frecuencia normal (~7 min) deja el tren
           // siguiente fuera de ese alcance.
@@ -3177,9 +3196,10 @@ class MetroGranadaMapCard extends HTMLElementBase {
           // se convierte en fantasma: eso perpetuaria el de mas.
           const bornEvent = pendingGenerationEvents(o)
             .find((e) => e.kind === "born");
-          // ...salvo en el tramo central Cerrillo-Fernando, donde
-          // un metro ya pintado no desaparece: pasa a fantasma
-          // igual que los demas hasta reaparecer o salir.
+          // ...salvo en el tramo protegido Cerrillo-Armilla,
+          // donde un metro ya pintado no desaparece: pasa a
+          // fantasma igual que los demas hasta reaparecer, girar
+          // en Armilla o salir del tramo.
           if (bornEvent && !trainInCentralStretch(o, model, 0.5) &&
               (o._seenRefreshes || 0) <
               generationConfirmRefreshes("born", dir,
@@ -3203,10 +3223,15 @@ class MetroGranadaMapCard extends HTMLElementBase {
       // Girado en terminal aun sin tren saliente que reclamar:
       // se queda parado en la terminal esperando su salida. El
       // que aun viene llegando no caduca: entre Juncaril y
-      // Albolote no desaparece aunque lleve mucho en giro.
+      // Albolote no desaparece aunque lleve mucho en giro. Y el
+      // esperando en Armilla tampoco caduca a los 20 min (orden
+      // de Eloy 2026-12-28: en Armilla no desaparece ninguno):
+      // solo sale cuando su salida lo reclama, a cocheras o por
+      // fin de servicio.
       const waiting = old.filter((o) => !used.has(o) && o.turnaround &&
         o.turnaroundPhase !== "departed" && !o._sentToDepot &&
-        (o.turnaroundPhase === "arriving" ||
+        (o.turnaroundFrom === "armilla" ||
+         o.turnaroundPhase === "arriving" ||
          now - (o.turnaroundCreatedAt || now) < TURNAROUND_MAX_WAIT_MS));
       // Desaparece cerca de su destino (los minutos ya cuentan el
       // tren siguiente): gira en terminal en vez de esfumarse. Si
